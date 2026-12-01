@@ -63,10 +63,20 @@ if command -v ffmpeg >/dev/null; then
 elif [ "${CLIP_NOTIFIER_SKIP_FFMPEG:-0}" = 1 ]; then
   echo "skipping ffmpeg (CLIP_NOTIFIER_SKIP_FFMPEG=1)"
 else
-  echo "installing ffmpeg (this can take a few minutes)..."
-  if DEBIAN_FRONTEND=noninteractive apt-get update -qq &&
-     DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends ffmpeg >/dev/null; then
-    echo "ffmpeg installed"
+  # Show apt's own output: on a fresh SD card ffmpeg pulls 100+ packages
+  # (~150 MB), which over a slow link (e.g. an LTE dongle that took the
+  # default route) can take many minutes and looked like a hang when the
+  # output was hidden.
+  route="$(ip route get 1.1.1.1 2>/dev/null | sed -n 's/.* dev \([^ ]*\).*/\1/p' | head -1)"
+  echo "==> installing ffmpeg (downloads via ${route:-unknown interface}; can take several minutes)"
+  # Wait for (and report) other apt/dpkg runs such as unattended-upgrades
+  # instead of failing on the lock.
+  apt_opts=(-o DPkg::Lock::Timeout=900 -o Dpkg::Use-Pty=0)
+  echo "==> apt-get update"
+  if DEBIAN_FRONTEND=noninteractive apt-get "${apt_opts[@]}" update &&
+     echo "==> apt-get install ffmpeg" &&
+     DEBIAN_FRONTEND=noninteractive apt-get "${apt_opts[@]}" install -y --no-install-recommends ffmpeg; then
+    echo "==> ffmpeg installed"
   else
     echo "warning: ffmpeg install failed; only text notifications will work." >&2
     echo "         Retry later with: sudo apt-get install ffmpeg" >&2
