@@ -91,4 +91,30 @@ mkdir -p /mutable/clip-notifier
 systemctl daemon-reload
 systemctl enable clip-notifier.service
 systemctl restart clip-notifier.service
-echo "clip-notifier installed; settings: http://<pi>:8091/  logs: journalctl -u clip-notifier -f"
+
+# Tell the user where the settings page is, once the service answers.
+port=8091
+if [ -f /mutable/clip-notifier/env ]; then
+  p="$(sed -n 's/^[[:space:]]*CLIP_NOTIFIER_WEB_PORT=//p' /mutable/clip-notifier/env | tail -1)"
+  [ -n "$p" ] && port="$p"
+fi
+up=0
+for _ in $(seq 1 20); do
+  if curl -s -o /dev/null --max-time 2 "http://127.0.0.1:$port/api/status"; then up=1; break; fi
+  sleep 1
+done
+
+echo
+echo "==> clip-notifier installed"
+if [ "$up" = 1 ]; then
+  echo "    Settings page:"
+  echo "      http://$(hostname).local:$port/"
+  ip -4 -o addr show scope global 2>/dev/null | while read -r _ dev _ cidr _; do
+    echo "      http://${cidr%/*}:$port/   ($dev)"
+  done
+  echo "    Enter the Iris webhook URL there and press Save, then use the test buttons."
+else
+  echo "    warning: the service is not answering on port $port yet." >&2
+  echo "    Check: systemctl status clip-notifier; journalctl -u clip-notifier -n 50" >&2
+fi
+echo "    Logs: journalctl -u clip-notifier -f"
