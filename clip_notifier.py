@@ -31,6 +31,7 @@ Standard library only (python3 is already a SentryUSB dependency).
 """
 
 import argparse
+import datetime
 import http.server
 import json
 import os
@@ -489,11 +490,46 @@ def event_label(key):
                       name.split("_", 1)[1].replace("-", ":"))
 
 
-def event_reason(fs, key):
-    """Short human reason from event.json, or None if the car wrote none."""
+def read_event_json(fs, key):
+    """The event folder's event.json as a dict, or None if absent/unreadable."""
     try:
         data = json.loads(fs.read_file("TeslaCam/%s/event.json" % key).decode("utf-8", "replace"))
     except (OSError, FsError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+# event.json timestamps further than this from the folder name are ignored:
+# a different time zone (or a bogus value) would cut the wrong footage.
+EVENT_JSON_MAX_SKEW = 15 * 60
+
+
+def event_json_time(data, key):
+    """Epoch of event.json's "timestamp" (ISO 8601; naive = car local time,
+    like the folder names), or None when missing, unparsable or too far
+    from the folder time."""
+    value = (data or {}).get("timestamp")
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        dt = datetime.datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        t = time.mktime(dt.timetuple()) + dt.microsecond / 1e6
+    else:
+        t = dt.timestamp()
+    if abs(t - event_time(key)) > EVENT_JSON_MAX_SKEW:
+        log("%s: event.json timestamp %s is %.0f min from the folder time; ignoring it"
+            % (key, value, abs(t - event_time(key)) / 60))
+        return None
+    return t
+
+
+def event_reason(fs, key, data=None):
+    """Short human reason from event.json, or None if the car wrote none."""
+    data = data if data is not None else read_event_json(fs, key)
+    if not data:
         return None
     reason = str(data.get("reason") or "").strip()
     city = str(data.get("city") or "").strip()
@@ -571,7 +607,7 @@ def default_settings():
         "video_seconds": 20.0,
         "max_upload_mb": 45.0,
         "file_wait": 90.0,
-        "ffmpeg_cpu": "2",         # cores ffmpeg may use: "max", "3", "2", "1"
+        "ffmpeg_cpu": "3",         # cores ffmpeg may use: "max", "3", "2", "1"
         "power_check": True,
         "power_interval": 5.0,     # seconds between checks
         "power_cooldown": 10.0,    # minutes without undervoltage before "recovered"
@@ -707,27 +743,39 @@ def pick_clip(clips, t_event):
 
 def wait_for_clip(image_path, key, cameras, deadline, stop):
     """Wait until the clip covering the event exists for the wanted cameras
-    and its sizes stopped changing. Returns (start, {camera: name}) or
-    (None, {}) when nothing usable appeared. Best effort at the deadline."""
-    t_event = event_time(key)
+    and its sizes stopped changing. The event time is event.json's
+    timestamp when the folder has one (re-read every pass: the car may
+    write it after the clips), else the folder name.
+
+    Returns a dict {start, names: {camera: name}, clips, t_event, ts_src,
+    data}; start is None when nothing usable appeared. Best effort at the
+    deadline."""
     last_sizes = None
     settled_since = None
-    best = (None, {})
+    best = {"start": None, "names": {}, "clips": {}, "t_event": event_time(key),
+            "ts_src": "폴더 이름", "data": None}
     while True:
+        data = None
         try:
             img = Image(image_path)
             try:
-                clips = list_clips(open_camfs(img), key)
+                fs = open_camfs(img)
+                clips = list_clips(fs, key)
+                data = read_event_json(fs, key)
             finally:
                 img.close()
         except (OSError, FsError) as exc:
             log("clip listing failed for %s: %s" % (key, exc))
             clips = {}
+        t_json = event_json_time(data, key)
+        t_event = t_json if t_json is not None else event_time(key)
+        ts_src = "event.json" if t_json is not None else "폴더 이름"
         start = pick_clip(clips, t_event)
         cams = {c: clips[start][c] for c in cameras if c in clips[start]} if start is not None else {}
         if cams:
             sizes = {c: v[1] for c, v in cams.items()}
-            best = (start, {c: v[0] for c, v in cams.items()})
+            best = {"start": start, "names": {c: v[0] for c, v in cams.items()},
+                    "clips": clips, "t_event": t_event, "ts_src": ts_src, "data": data}
             covers = t_event < start + 60
             settled = sizes == last_sizes and all(sizes.values())
             if settled:
@@ -792,6 +840,40 @@ def clip_duration(src):
     return 60.0
 
 
+def window_clips(clips, t_event, seconds, max_clips=3):
+    """Start times of the clips overlapping [t_event - s/2, t_event + s/2],
+    so a window near a clip boundary can borrow from the neighbour. A clip
+    is taken to run until the next one starts (60 s for the last)."""
+    starts = sorted(clips)
+    if not starts:
+        return []
+    lo, hi = t_event - seconds / 2, t_event + seconds / 2
+    picked = []
+    for i, st in enumerate(starts):
+        end = starts[i + 1] if i + 1 < len(starts) else st + 60
+        if st < hi and end > lo:
+            picked.append(st)
+    if not picked:
+        picked = [pick_clip(clips, t_event)]
+    # Keep the clips nearest the event when more than max_clips overlap.
+    picked.sort(key=lambda st: abs(st - t_event))
+    return sorted(picked[:max_clips])
+
+
+def timeline_offset(starts, durations, t_event):
+    """Position of t_event in the concatenation of clips that begin at
+    `starts` and last `durations` seconds (gaps between clips collapse)."""
+    pos = 0.0
+    for i, (st, dur) in enumerate(zip(starts, durations)):
+        last = i == len(starts) - 1
+        if t_event < st:
+            return pos
+        if t_event < st + dur or last:
+            return pos + min(max(0.0, t_event - st), dur)
+        pos += dur
+    return pos
+
+
 def clip_window(offset, seconds, duration):
     """(start, length) of a `seconds` window centred on `offset`, kept inside
     the clip. Events often fall after the end of the last saved clip."""
@@ -815,13 +897,54 @@ def make_photo(src, dst, offset, size, cpu="max"):
                    + ["-q:v", str(q), "-update", "1", dst], timeout=60, cpu=cpu)
 
 
-def make_grid_video(sources, dst, offset, seconds, size, cpu="max"):
-    """Merge the four cameras into one 2x2 video (CAMERAS order). A missing
-    camera becomes a black tile."""
+CLOCK_FONTS = (
+    "/usr/share/fonts/truetype/dejavu/DejaVuSansMono-Bold.ttf",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+)
+
+
+def clock_overlay(epoch):
+    """",drawtext=..." burning in a running dashcam-style clock
+    (YYYY-MM-DD HH:MM:SS, local time) that starts at `epoch`; "" when
+    no font is available, so the merge still works without it."""
+    font = next((f for f in CLOCK_FONTS if os.path.exists(f)), None)
+    if font is None:
+        return ""
+    # pts:localtime:<offset> prints the frame time + offset as local
+    # "%Y-%m-%d %H:%M:%S"; colons inside the expression are escaped for
+    # the filtergraph parser.
+    return (",drawtext=fontfile=%s:text='%%{pts\\:localtime\\:%.3f}'"
+            ":x=(w-tw)/2:y=h*0.012:fontsize=h/24:fontcolor=white"
+            ":box=1:boxcolor=black@0.55:boxborderw=6" % (font, epoch))
+
+
+def make_grid_video(sources, starts, t_event, dst, seconds, size, cpu="max"):
+    """Merge the four cameras into one 2x2 video (CAMERAS order), cut to
+    `seconds` around `t_event`. sources: {camera: [path per start]} for the
+    consecutive clips beginning at `starts`; several clips per camera are
+    joined with the concat demuxer so the window can span a boundary. A
+    missing camera becomes a black tile."""
     _, _, (tw, th), kbps = SIZE_PRESETS[size]
-    present = [sources[c] for c in CAMERAS if c in sources]
-    duration = min(clip_duration(p) for p in present)
-    start, length = clip_window(offset, seconds, duration)
+    ref = next(sources[c] for c in CAMERAS if c in sources)
+    durations = [clip_duration(p) for p in ref]
+    offset = timeline_offset(starts, durations, t_event)
+    start, length = clip_window(offset, seconds, sum(durations))
+    # Which part of each clip the window covers. Seeking (-ss) on a concat
+    # input decodes from the first file's start, so a cut 50 s in cost ~4x
+    # the work; per-file inpoint/outpoint (or a plain seek when only one
+    # clip is involved) reads just the window.
+    segments = []     # (clip index, inpoint, outpoint)
+    pos = 0.0
+    for i, dur in enumerate(durations):
+        lo, hi = max(start, pos), min(start + length, pos + dur)
+        if hi - lo > 0.05:
+            segments.append((i, lo - pos, hi - pos))
+        pos += dur
+    if not segments:
+        segments = [(len(durations) - 1, max(0.0, durations[-1] - length), durations[-1])]
+    # Wall-clock time of the first output frame, for the burned-in clock.
+    clock_start = starts[segments[0][0]] + segments[0][1]
     args, labels, n = [], [], 0
     filters = []
     threads = cpu_threads(cpu)
@@ -830,10 +953,23 @@ def make_grid_video(sources, dst, offset, seconds, size, cpu="max"):
     dec_threads = [] if cpu == "max" else ["-threads", str(threads)]
     for cam in CAMERAS:
         if cam in sources:
+            paths = sources[cam]
+            if len(segments) == 1:
+                i, inp, _ = segments[0]
+                src_args = ["-ss", "%.3f" % inp, "-i", paths[i]]
+            else:
+                listfile = os.path.join(os.path.dirname(dst), "concat-%s.txt" % cam)
+                with open(listfile, "w", encoding="utf-8") as f:
+                    for i, inp, outp in segments:
+                        f.write("file '%s'\n" % paths[i].replace("'", "'\\''"))
+                        if inp > 0.05:
+                            f.write("inpoint %.3f\n" % inp)
+                        if outp < durations[i] - 0.05:
+                            f.write("outpoint %.3f\n" % outp)
+                src_args = ["-f", "concat", "-safe", "0", "-i", listfile]
             # Finite inputs everywhere: an endless source next to a video
             # that yields no frames would never finish.
-            args += dec_threads + ["-ss", "%.2f" % start, "-t", "%.2f" % length,
-                                   "-i", sources[cam]]
+            args += dec_threads + ["-t", "%.2f" % length] + src_args
             filters.append("[%d:v]scale=%d:%d:force_original_aspect_ratio=decrease,"
                            "pad=%d:%d:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=30[v%d]"
                            % (n, tw, th, tw, th, n))
@@ -846,8 +982,8 @@ def make_grid_video(sources, dst, offset, seconds, size, cpu="max"):
     # Tesla clips have no audio and KakaoTalk may reject video without one,
     # so add a silent AAC track.
     args += ["-f", "lavfi", "-t", "%.2f" % length, "-i", "anullsrc=r=44100:cl=mono"]
-    filters.append("%sxstack=inputs=4:layout=0_0|w0_0|0_h0|w0_h0,format=yuv420p[v]"
-                   % "".join(labels))
+    filters.append("%sxstack=inputs=4:layout=0_0|w0_0|0_h0|w0_h0%s,format=yuv420p[v]"
+                   % ("".join(labels), clock_overlay(clock_start)))
     # Software x264 only: the Pi 4 hardware encoder (h264_v4l2m2m) wedged
     # its kernel driver in testing ("bcm2835-codec: Mutex fail") and every
     # later encode hung until reboot. ultrafast keeps a Pi 4 usable.
@@ -1016,8 +1152,9 @@ def process_event(shared, s, prefix, key):
         # 1. wait for the car to finish writing the clip
         shared.set_working("%s: 파일 저장 대기" % label)
         deadline = time.time() + s["file_wait"]
-        start, names = wait_for_clip(shared.args.image, key, cams, deadline,
-                                     lambda: False)
+        found = wait_for_clip(shared.args.image, key, cams, deadline, lambda: False)
+        start, names, clips = found["start"], found["names"], found["clips"]
+        t_event, ts_src = found["t_event"], found["ts_src"]
         if start is None:
             send_text(shared, s, prefix + "⚠️ %s: 영상 파일을 찾지 못해 텍스트로만 알립니다" % label)
             return
@@ -1034,24 +1171,42 @@ def process_event(shared, s, prefix, key):
                       % (label, cam_text, kind_label,
                          {"original": "원본", "medium": "보통", "small": "작게"}[s["size"]]))
         shared.set_working("%s: 파일 추출" % label)
+        # A photo needs only the clip holding the event; a video takes every
+        # clip overlapping the window, so a cut near a boundary keeps both
+        # sides. A camera missing any of those clips becomes a black tile.
+        if s["attach"] == "photo":
+            starts = [start]
+        else:
+            starts = window_clips(clips, t_event, s["video_seconds"])
         img = Image(shared.args.image)
         try:
             fs = open_camfs(img)
-            reason = event_reason(fs, key)
-            sources = {}
-            for cam, name in names.items():
-                dst = os.path.join(work, "src-%s.mp4" % cam)
-                fs.copy_file("TeslaCam/%s/%s" % (key, name), dst)
-                sources[cam] = dst
+            reason = event_reason(fs, key, found["data"])
+            sources = {}      # camera -> [local path per start]
+            for cam in names:
+                if not all(cam in clips[st] for st in starts):
+                    continue
+                paths = []
+                for i, st in enumerate(starts):
+                    dst = os.path.join(work, "src-%s-%d.mp4" % (cam, i))
+                    fs.copy_file("TeslaCam/%s/%s" % (key, clips[st][cam][0]), dst)
+                    paths.append(dst)
+                sources[cam] = paths
         finally:
             img.close()
+        if not sources:
+            send_text(shared, s, prefix + "⚠️ %s: 영상 파일을 찾지 못해 텍스트로만 알립니다" % label)
+            return
 
         # 3. convert (shrinking further if over the upload limit)
-        offset = max(0.0, event_time(key) - start)
+        offset = max(0.0, t_event - start)
         limit = s["max_upload_mb"] * 1024 * 1024
         size_levels = list(SIZE_ORDER[SIZE_ORDER.index(s["size"]):])
         files = []
+        conv_started = time.time()
+        tries = 0
         for level in size_levels:
+            tries += 1
             shared.set_working("%s: %s 변환 (%s)" % (label, kind_label, level))
             files = []
             stamp = key.split("/", 1)[1]
@@ -1060,16 +1215,23 @@ def process_event(shared, s, prefix, key):
                     if cam not in sources:
                         continue
                     out = os.path.join(work, "%s-%s.jpg" % (stamp, cam))
-                    make_photo(sources[cam], out, offset, level, s["ffmpeg_cpu"])
+                    make_photo(sources[cam][0], out, offset, level, s["ffmpeg_cpu"])
                     files.append((os.path.basename(out), "image/jpeg", out))
             else:
                 out = os.path.join(work, "%s-4cam.mp4" % stamp)
-                make_grid_video(sources, out, offset, s["video_seconds"], level, s["ffmpeg_cpu"])
+                make_grid_video(sources, starts, t_event, out, s["video_seconds"], level,
+                                s["ffmpeg_cpu"])
                 files.append((os.path.basename(out), "video/mp4", out))
             total = sum(os.path.getsize(f[2]) for f in files)
             if total <= limit:
                 break
             log("%s: %.1fMB over limit at size=%s" % (label, total / 1048576, level))
+        conv_secs = time.time() - conv_started
+        conv_text = "%s 변환 %s (CPU %s%s)" % (
+            "영상" if s["attach"] == "video" else "사진", human_duration(conv_secs),
+            "제한 없음" if s["ffmpeg_cpu"] == "max" else s["ffmpeg_cpu"] + "코어",
+            ", 크기 줄여 %d번 시도" % tries if tries > 1 else "")
+        log("%s: %s" % (label, conv_text))
         total = sum(os.path.getsize(f[2]) for f in files)
         if total > limit:
             send_text(shared, s, prefix + "⚠️ %s: 파일이 %.1fMB로 제한(%.0fMB)을 넘어 보내지 않았습니다"
@@ -1078,13 +1240,17 @@ def process_event(shared, s, prefix, key):
 
         # 4. upload
         if progress:
-            send_text(shared, s, prefix + "⬆️ %s: %s %d개 업로드 중 (%s)"
-                      % (label, kind_label, len(files), human_size(total)))
+            send_text(shared, s, prefix + "⬆️ %s: %s %d개 업로드 중 (%s, %s)"
+                      % (label, kind_label, len(files), human_size(total), conv_text))
         shared.set_working("%s: 업로드" % label)
         caption = "✅ %s%s\n%s %s" % (label, " (%s)" % reason if reason else "",
                                       cam_text, kind_label)
         if s["attach"] == "video":
             caption += "\n" + GRID_CAPTION
+        caption += "\n기준 시각: %s (%s)%s" % (
+            time.strftime("%H:%M:%S", time.localtime(t_event)), ts_src,
+            ", 클립 %d개 이어 붙임" % len(starts) if len(starts) > 1 else "")
+        caption += "\n%s" % conv_text
         try:
             iris_send_files(s, prefix + caption, files)
             shared.add_history(prefix + caption, True, "파일 %d개, %s" % (len(files), human_size(total)))
