@@ -1664,6 +1664,113 @@ def run(args):
 
 
 # --------------------------------------------------------------------------
+# Version check and self-update
+# --------------------------------------------------------------------------
+
+REPO = os.environ.get("CLIP_NOTIFIER_REPO", "perpet99/tesla_clip-notifier")
+UPDATE_UNIT = "clip-notifier-update"
+UPDATE_LOG = "/mutable/clip-notifier/update.log"
+UPDATE_CHECK_TTL = 600          # GitHub allows 60 unauthenticated calls/hour
+_update_cache = {"t": 0.0, "data": None}
+_update_lock = threading.Lock()
+
+
+def github_json(path):
+    req = urllib.request.Request(
+        "https://api.github.com/repos/%s/%s" % (REPO, path),
+        headers={"Accept": "application/vnd.github+json", "User-Agent": "clip-notifier"})
+    with urllib.request.urlopen(req, timeout=10) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def check_update(force=False):
+    """Compare the installed commit (VERSION) with the latest on main.
+    status: latest | outdated | unknown (installed version is not a
+    commit, e.g. "local") | error."""
+    with _update_lock:
+        cached = _update_cache["data"]
+        if cached and not force and time.time() - _update_cache["t"] < UPDATE_CHECK_TTL:
+            return cached
+    out = {"current": VERSION, "repo": REPO, "checked": time.time()}
+    try:
+        head = github_json("commits/main")
+        sha = head["sha"]
+        out.update(latest=sha[:7], latest_sha=sha,
+                   latest_date=head["commit"]["committer"]["date"],
+                   latest_message=head["commit"]["message"].split("\n", 1)[0])
+        if not re.fullmatch(r"[0-9a-f]{7,40}", VERSION):
+            out["status"] = "unknown"
+        elif sha.startswith(VERSION):
+            out["status"] = "latest"
+        else:
+            try:
+                cmp = github_json("compare/%s...%s" % (VERSION, sha))
+                out["behind"] = cmp.get("ahead_by", 0)
+                out["commits"] = [{"sha": c["sha"][:7],
+                                   "message": c["commit"]["message"].split("\n", 1)[0]}
+                                  for c in cmp.get("commits", [])][-15:]
+                out["status"] = "outdated" if out["behind"] else "latest"
+            except (urllib.error.URLError, OSError, ValueError, KeyError):
+                out["status"] = "outdated"
+    except (urllib.error.URLError, OSError, ValueError, KeyError) as exc:
+        out["status"] = "error"
+        out["error"] = str(getattr(exc, "reason", exc))
+    with _update_lock:
+        _update_cache.update(t=time.time(), data=out)
+    return out
+
+
+def update_running():
+    try:
+        return subprocess.run(["systemctl", "is-active", "--quiet", UPDATE_UNIT],
+                              timeout=5).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+def start_update():
+    """Run install.sh for the latest commit in its own transient systemd
+    unit: install.sh restarts this service, which would kill a child
+    process. Output goes to UPDATE_LOG. Raises ValueError with a reason."""
+    if update_running():
+        raise ValueError("이미 업데이트 중입니다")
+    if not hasattr(os, "geteuid") or os.geteuid() != 0 or not shutil.which("systemd-run"):
+        raise ValueError("이 환경에서는 웹 업데이트를 할 수 없습니다 (root와 systemd-run 필요)")
+    info = check_update(force=True)
+    sha = info.get("latest_sha")
+    if not sha:
+        raise ValueError("최신 버전을 확인하지 못했습니다: %s" % info.get("error", "알 수 없음"))
+    base = "https://raw.githubusercontent.com/%s/%s" % (REPO, sha)
+    os.makedirs(os.path.dirname(UPDATE_LOG), exist_ok=True)
+    with open(UPDATE_LOG, "w", encoding="utf-8") as f:
+        f.write("== %s -> %s (%s)\n" % (VERSION, sha[:7], time.strftime("%Y-%m-%d %H:%M:%S")))
+    script = ("set -o pipefail; curl -fsSL --retry 3 '%s/install.sh' | "
+              "CLIP_NOTIFIER_RAW_BASE='%s' bash; echo \"== exit $?\"" % (base, base))
+    subprocess.run(["systemctl", "reset-failed", UPDATE_UNIT],
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    res = subprocess.run(
+        ["systemd-run", "--unit", UPDATE_UNIT, "--collect", "--quiet",
+         "-p", "StandardOutput=append:" + UPDATE_LOG,
+         "-p", "StandardError=append:" + UPDATE_LOG,
+         "/bin/bash", "-c", script],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30)
+    if res.returncode != 0:
+        raise ValueError("업데이트를 시작하지 못했습니다: %s"
+                         % res.stderr.decode("utf-8", "replace").strip()[-200:])
+    log("update started: %s -> %s" % (VERSION, sha[:7]))
+    return sha[:7]
+
+
+def update_status():
+    try:
+        with open(UPDATE_LOG, encoding="utf-8", errors="replace") as f:
+            lines = f.read().splitlines()
+    except OSError:
+        lines = []
+    return {"running": update_running(), "log": "\n".join(lines[-40:]), "current": VERSION}
+
+
+# --------------------------------------------------------------------------
 # Web settings page
 # --------------------------------------------------------------------------
 
@@ -1733,6 +1840,13 @@ dl{display:grid;grid-template-columns:auto 1fr;gap:4px 16px;margin:0}dt{color:va
 <div id="msg"></div>
 </div>
 </form>
+<section class="card"><h2>버전</h2>
+<dl id="ver"><dt>확인 중…</dt><dd></dd></dl>
+<ul id="vcommits" class="hint" style="margin:8px 0 0;padding-left:18px"></ul>
+<div class="actions" style="margin-top:10px"><button type="button" id="vcheck">다시 확인</button><button type="button" class="primary" id="vupdate" style="display:none">업데이트</button></div>
+<div id="vmsg" style="min-height:1.2em;font-size:13.5px;text-align:right;margin-top:6px"></div>
+<pre id="vlog" style="display:none;max-height:260px;overflow:auto;white-space:pre-wrap;font-size:12px;background:rgba(127,127,127,.12);border-radius:8px;padding:8px;margin:8px 0 0"></pre>
+</section>
 <section class="card"><h2>상태</h2><dl id="st"></dl></section>
 <section class="card"><h2>최근 전송</h2><div id="hist"></div></section>
 </main><script>
@@ -1808,6 +1922,40 @@ $("testev").addEventListener("click",async()=>{
   const [ok,d]=await post("api/test-event");
   say(ok?`${d.event} 이벤트로 테스트를 시작했습니다. 진행 상황은 아래에 표시됩니다.`:"시작 실패: "+d.error,ok);refresh();
 });
+function vsay(t,ok){const m=$("vmsg");m.textContent=t;m.className=ok?"ok":"bad"}
+let vlatest=null,vpoll=null;
+async function vcheck(force){
+  $("vupdate").style.display="none";
+  let d;try{d=await (await fetch("api/update/check"+(force?"?force=1":""))).json()}catch(e){vsay("버전 확인 실패",false);return}
+  vlatest=d.latest;
+  const st={latest:'<span class="ok">최신 버전입니다</span>',outdated:`<span class="bad">새 버전이 있습니다${d.behind?" ("+d.behind+"개 커밋)":""}</span>`,unknown:'<span class="bad">설치 버전을 알 수 없어 비교할 수 없습니다</span>',error:'<span class="bad">GitHub 확인 실패: '+esc(d.error||"")+'</span>'}[d.status]||"";
+  $("ver").innerHTML=`<dt>설치된 버전</dt><dd>${esc(d.current)}</dd>`+
+    (d.latest?`<dt>최신 버전</dt><dd>${esc(d.latest)} · ${esc((d.latest_date||"").replace("T"," ").replace("Z"," UTC"))}<br><span class="hint" style="display:inline">${esc(d.latest_message||"")}</span></dd>`:"")+
+    `<dt>상태</dt><dd>${st}</dd>`;
+  $("vcommits").innerHTML=(d.commits||[]).slice().reverse().map(c=>`<li><code>${esc(c.sha)}</code> ${esc(c.message)}</li>`).join("");
+  if(d.status==="outdated"||d.status==="unknown")$("vupdate").style.display="";
+}
+async function vwatch(){
+  let d;try{d=await (await fetch("api/update/status")).json()}catch(e){vsay("서비스 재시작 중…",true);return}
+  if(!("running" in d)){  // now running a version without this API: it was installed
+    clearInterval(vpoll);vpoll=null;vsay("업데이트 완료. 잠시 후 새로 고칩니다.",true);setTimeout(()=>location.reload(),4000);return}
+  $("vlog").style.display="";$("vlog").textContent=d.log;$("vlog").scrollTop=1e9;
+  if(d.running){vsay("업데이트 중…",true);return}
+  clearInterval(vpoll);vpoll=null;
+  const okDone=/clip-notifier \S+ installed/.test(d.log)&&/== exit 0/.test(d.log);
+  vsay(okDone?`업데이트 완료 (${d.current}). 잠시 후 새로 고칩니다.`:"업데이트가 실패했거나 중단됐습니다. 로그를 확인하세요.",okDone);
+  if(okDone)setTimeout(()=>location.reload(),4000);
+}
+$("vcheck").addEventListener("click",()=>{vsay("",true);vcheck(true)});
+$("vupdate").addEventListener("click",async()=>{
+  if(!confirm(`${vlatest||"최신"} 버전으로 업데이트할까요?\n설치 중 clip-notifier가 잠시 재시작됩니다.`))return;
+  $("vupdate").style.display="none";vsay("업데이트를 시작합니다…",true);
+  const [ok,d]=await post("api/update/run");
+  if(!ok){vsay("시작 실패: "+(d.error||""),false);$("vupdate").style.display="";return}
+  vpoll=setInterval(vwatch,2000);vwatch();
+});
+vcheck(false);
+fetch("api/update/status").then(r=>r.json()).then(d=>{if(d.running){vpoll=setInterval(vwatch,2000);vwatch()}}).catch(()=>{});
 refresh();setInterval(refresh,3000);
 </script></body></html>
 """
@@ -1835,6 +1983,10 @@ def start_web(shared, bind, port):
                 self._send(200, PAGE.encode("utf-8"), "text/html; charset=utf-8")
             elif path == "/api/status":
                 self._send(200, shared.snapshot())
+            elif path == "/api/update/check":
+                self._send(200, check_update(force="force=1" in self.path))
+            elif path == "/api/update/status":
+                self._send(200, update_status())
             else:
                 self._send(404, {"error": "not found"})
 
@@ -1867,6 +2019,11 @@ def start_web(shared, bind, port):
                     return
                 shared.jobs.put(("process", [latest], True))
                 self._send(200, {"event": latest})
+            elif path == "/api/update/run":
+                try:
+                    self._send(200, {"started": True, "target": start_update()})
+                except ValueError as exc:
+                    self._send(400, {"error": str(exc)})
             else:
                 self._send(404, {"error": "not found"})
 
