@@ -1,0 +1,1501 @@
+#!/usr/bin/env python3
+"""clip-notifier: push a notification within ~1 minute of the car adding a
+new SentryClips / SavedClips event folder.
+
+Standalone service; it does not touch SentryUSB's own code or state.
+
+How it sees new events without snapshots
+----------------------------------------
+The USB mass-storage gadget writes the car's data straight into
+/backingfiles/cam_disk.bin through the normal file write path, so a plain
+read() of that same file goes through the same page cache and sees what the
+car wrote. This program parses the MBR and the exFAT / FAT32 structures
+itself and only ever *reads* the image. It never mounts it: even a read-only
+kernel mount caches FAT metadata (stale listings) and puts a second
+filesystem driver on a disk the car owns.
+
+The car may be halfway through updating a directory when we read it, so a
+scan can fail or come back partial. A failed scan is skipped, and a name
+that vanishes for one scan is not forgotten, so it cannot fire twice.
+
+Usage
+-----
+  clip_notifier.py run                 # the service loop + settings page
+                                       # (http://<pi>:8091/)
+  clip_notifier.py ls  [PATH]          # list a directory inside the image
+  clip_notifier.py cat PATH            # print a (small) file inside the image
+  clip_notifier.py scan                # print current event folders
+  clip_notifier.py test-notify         # send one test notification
+
+Standard library only (python3 is already a SentryUSB dependency).
+"""
+
+import argparse
+import http.server
+import json
+import os
+import queue
+import re
+import shutil
+import ssl
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.error
+import urllib.request
+
+DEFAULT_IMAGE = "/backingfiles/cam_disk.bin"
+DEFAULT_STATE = "/mutable/clip-notifier/state.json"
+CONF_PATHS = ("/root/sentryusb.conf", "/boot/firmware/sentryusb.conf", "/boot/sentryusb.conf")
+EVENT_DIRS = ("SentryClips", "SavedClips")
+EVENT_NAME_RE = re.compile(r"^\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}$")
+
+MAX_DIR_BYTES = 8 * 1024 * 1024     # guards against corrupt / looping chains
+MAX_FILE_BYTES = 64 * 1024
+
+
+def log(msg):
+    print(time.strftime("%Y-%m-%d %H:%M:%S"), msg, flush=True)
+
+
+class FsError(Exception):
+    pass
+
+
+# --------------------------------------------------------------------------
+# Raw, read-only image access
+# --------------------------------------------------------------------------
+
+class Image:
+    def __init__(self, path):
+        self.path = path
+        self.fd = os.open(path, os.O_RDONLY | getattr(os, "O_BINARY", 0))
+
+    def close(self):
+        os.close(self.fd)
+
+    def read(self, offset, length):
+        if hasattr(os, "pread"):
+            data = os.pread(self.fd, length, offset)
+        else:  # Windows, for local testing only
+            os.lseek(self.fd, offset, os.SEEK_SET)
+            data = os.read(self.fd, length)
+        if len(data) != length:
+            raise FsError("short read at %d (%d of %d bytes)" % (offset, len(data), length))
+        return data
+
+
+def partition_offset(img):
+    """Byte offset of the CAM filesystem: partition 1 of the MBR, or 0 when
+    the image has no partition table."""
+    sector0 = img.read(0, 512)
+    if sector0[3:11] == b"EXFAT   " or sector0[82:90] == b"FAT32   ":
+        return 0
+    if sector0[510:512] != b"\x55\xaa":
+        raise FsError("no MBR signature")
+    for i in range(4):
+        entry = sector0[446 + 16 * i: 446 + 16 * (i + 1)]
+        ptype = entry[4]
+        lba = struct.unpack_from("<I", entry, 8)[0]
+        if ptype != 0 and lba != 0:
+            return lba * 512
+    raise FsError("MBR has no partition")
+
+
+class Entry:
+    __slots__ = ("name", "is_dir", "first_cluster", "size", "contiguous")
+
+    def __init__(self, name, is_dir, first_cluster, size, contiguous=False):
+        self.name = name
+        self.is_dir = is_dir
+        self.first_cluster = first_cluster
+        self.size = size
+        self.contiguous = contiguous
+
+
+class CamFs:
+    """Common path walking; subclasses implement root/list_dir/read_entry."""
+
+    def list_path(self, path):
+        entries = self.root_entries()
+        for part in [p for p in path.replace("\\", "/").split("/") if p]:
+            match = next((e for e in entries if e.name.lower() == part.lower()), None)
+            if match is None:
+                raise FileNotFoundError(path)
+            if not match.is_dir:
+                raise NotADirectoryError(path)
+            entries = self.list_dir(match)
+        return entries
+
+    def lookup(self, path):
+        parts = [p for p in path.replace("\\", "/").split("/") if p]
+        if not parts:
+            raise FsError("empty path")
+        parent = self.list_path("/".join(parts[:-1]))
+        match = next((e for e in parent if e.name.lower() == parts[-1].lower()), None)
+        if match is None:
+            raise FileNotFoundError(path)
+        return match
+
+    def read_file(self, path, limit=MAX_FILE_BYTES):
+        entry = self.lookup(path)
+        if entry.is_dir:
+            raise IsADirectoryError(path)
+        if entry.size > limit:
+            raise FsError("%s is larger than %d bytes" % (path, limit))
+        if entry.size == 0 or entry.first_cluster == 0:
+            return b""
+        return self.read_clusters(entry.first_cluster, entry.size, entry.contiguous)[:entry.size]
+
+    def copy_file(self, path, dest, chunk=4 * 1024 * 1024):
+        """Stream a (large) file out of the image into `dest`; returns bytes."""
+        entry = self.lookup(path)
+        if entry.is_dir:
+            raise IsADirectoryError(path)
+        remaining = entry.size
+        with open(dest, "wb") as out:
+            if remaining == 0 or entry.first_cluster == 0:
+                return 0
+            for offset, length in self._runs(entry):
+                while length > 0 and remaining > 0:
+                    n = min(chunk, length, remaining)
+                    out.write(self.img.read(offset, n))
+                    offset += n
+                    length -= n
+                    remaining -= n
+                if remaining <= 0:
+                    break
+        if remaining > 0:
+            raise FsError("cluster chain shorter than file size for %s" % path)
+        return entry.size
+
+    def _runs(self, entry):
+        """(offset, length) byte runs of a file, merging adjacent clusters."""
+        if entry.contiguous:
+            n = -(-entry.size // self.cluster_size)
+            yield self.cluster_offset(entry.first_cluster), n * self.cluster_size
+            return
+        start = prev = entry.first_cluster
+        count = 1
+        seen = {start}
+        limit = -(-entry.size // self.cluster_size)
+        while count < limit:
+            nxt = self.fat_next(prev)
+            if nxt is None:
+                break
+            if nxt in seen:
+                raise FsError("cluster loop at %d" % nxt)
+            seen.add(nxt)
+            if nxt != prev + 1:
+                yield self.cluster_offset(start), (prev - start + 1) * self.cluster_size
+                start = nxt
+            prev = nxt
+            count += 1
+        yield self.cluster_offset(start), (prev - start + 1) * self.cluster_size
+
+    # Shared cluster-chain reader --------------------------------------
+    def read_clusters(self, first, length_hint, contiguous):
+        """Read a cluster run. `length_hint` (bytes) bounds contiguous runs;
+        FAT chains are followed until the end marker."""
+        out = bytearray()
+        if contiguous:
+            n = max(1, -(-length_hint // self.cluster_size))
+            return self.img.read(self.cluster_offset(first), n * self.cluster_size)
+        cluster = first
+        seen = set()
+        while True:
+            if cluster < 2 or cluster in seen:
+                raise FsError("bad cluster chain at %d" % cluster)
+            seen.add(cluster)
+            out += self.img.read(self.cluster_offset(cluster), self.cluster_size)
+            if len(out) > MAX_DIR_BYTES:
+                raise FsError("cluster chain too long")
+            if length_hint and len(out) >= length_hint:
+                break
+            nxt = self.fat_next(cluster)
+            if nxt is None:
+                break
+            cluster = nxt
+        return bytes(out)
+
+
+class Fat32(CamFs):
+    def __init__(self, img, base, boot):
+        self.img = img
+        bps = struct.unpack_from("<H", boot, 11)[0]
+        spc = boot[13]
+        reserved = struct.unpack_from("<H", boot, 14)[0]
+        nfats = boot[16]
+        fatsz = struct.unpack_from("<I", boot, 36)[0]
+        self.root_cluster = struct.unpack_from("<I", boot, 44)[0]
+        if bps not in (512, 1024, 2048, 4096) or spc == 0 or nfats == 0:
+            raise FsError("implausible FAT32 boot sector")
+        self.cluster_size = bps * spc
+        self.fat_off = base + reserved * bps
+        self.data_off = self.fat_off + nfats * fatsz * bps
+
+    def cluster_offset(self, c):
+        return self.data_off + (c - 2) * self.cluster_size
+
+    def fat_next(self, c):
+        val = struct.unpack("<I", self.img.read(self.fat_off + c * 4, 4))[0] & 0x0FFFFFFF
+        if val >= 0x0FFFFFF8 or val in (0, 1, 0x0FFFFFF7):
+            return None
+        return val
+
+    def root_entries(self):
+        return self._parse(self.read_clusters(self.root_cluster, 0, False))
+
+    def list_dir(self, entry):
+        return self._parse(self.read_clusters(entry.first_cluster, 0, False))
+
+    @staticmethod
+    def _parse(data):
+        entries = []
+        lfn = {}
+        for off in range(0, len(data) - 31, 32):
+            e = data[off:off + 32]
+            first = e[0]
+            if first == 0x00:
+                break
+            if first == 0xE5:
+                lfn = {}
+                continue
+            attr = e[11]
+            if attr == 0x0F:
+                seq = first & 0x1F
+                chars = e[1:11] + e[14:26] + e[28:32]
+                lfn[seq] = (chars, e[13])
+                continue
+            if attr & 0x08:  # volume label
+                lfn = {}
+                continue
+            short = e[0:11]
+            name = None
+            if lfn:
+                csum = 0
+                for b in short:
+                    csum = (((csum & 1) << 7) + (csum >> 1) + b) & 0xFF
+                if all(v[1] == csum for v in lfn.values()):
+                    raw = b"".join(lfn[k][0] for k in sorted(lfn))
+                    name = raw.decode("utf-16-le", "replace").split("\x00")[0].rstrip("￿")
+            if not name:
+                base = short[0:8].decode("ascii", "replace").rstrip()
+                ext = short[8:11].decode("ascii", "replace").rstrip()
+                if e[12] & 0x08:
+                    base = base.lower()
+                if e[12] & 0x10:
+                    ext = ext.lower()
+                name = base + ("." + ext if ext else "")
+            lfn = {}
+            if name in (".", ".."):
+                continue
+            hi, lo = struct.unpack_from("<H", e, 20)[0], struct.unpack_from("<H", e, 26)[0]
+            size = struct.unpack_from("<I", e, 28)[0]
+            entries.append(Entry(name, bool(attr & 0x10), (hi << 16) | lo, size))
+        return entries
+
+
+class ExFat(CamFs):
+    def __init__(self, img, base, boot):
+        self.img = img
+        fat_off = struct.unpack_from("<I", boot, 80)[0]
+        heap_off = struct.unpack_from("<I", boot, 88)[0]
+        self.root_cluster = struct.unpack_from("<I", boot, 96)[0]
+        bps_shift, spc_shift = boot[108], boot[109]
+        if not (9 <= bps_shift <= 12) or bps_shift + spc_shift > 25:
+            raise FsError("implausible exFAT boot sector")
+        bps = 1 << bps_shift
+        self.cluster_size = bps << spc_shift
+        self.fat_off = base + fat_off * bps
+        self.heap_off = base + heap_off * bps
+
+    def cluster_offset(self, c):
+        return self.heap_off + (c - 2) * self.cluster_size
+
+    def fat_next(self, c):
+        val = struct.unpack("<I", self.img.read(self.fat_off + c * 4, 4))[0]
+        if val >= 0xFFFFFFF7 or val < 2:
+            return None
+        return val
+
+    def root_entries(self):
+        return self._parse(self.read_clusters(self.root_cluster, 0, False))
+
+    def list_dir(self, entry):
+        return self._parse(self.read_clusters(entry.first_cluster, entry.size, entry.contiguous))
+
+    @staticmethod
+    def _parse(data):
+        entries = []
+        n = len(data) // 32
+        i = 0
+        while i < n:
+            e = data[i * 32:(i + 1) * 32]
+            etype = e[0]
+            if etype == 0x00:
+                break
+            if etype != 0x85:  # only in-use File entries start a set
+                i += 1
+                continue
+            secondary = e[1]
+            attrs = struct.unpack_from("<H", e, 4)[0]
+            if secondary < 2 or i + secondary >= n:
+                i += 1
+                continue
+            stream = data[(i + 1) * 32:(i + 2) * 32]
+            if stream[0] != 0xC0:
+                i += 1
+                continue
+            flags = stream[1]
+            name_len = stream[3]
+            first_cluster = struct.unpack_from("<I", stream, 20)[0]
+            size = struct.unpack_from("<Q", stream, 24)[0]
+            name_raw = b""
+            for k in range(2, secondary + 1):
+                ne = data[(i + k) * 32:(i + k + 1) * 32]
+                if ne[0] != 0xC1:
+                    break
+                name_raw += ne[2:32]
+            name = name_raw.decode("utf-16-le", "replace")[:name_len]
+            entries.append(Entry(name, bool(attrs & 0x10), first_cluster, size,
+                                 contiguous=bool(flags & 0x02)))
+            i += secondary + 1
+        return entries
+
+
+def open_camfs(img):
+    base = partition_offset(img)
+    boot = img.read(base, 512)
+    if boot[3:11] == b"EXFAT   ":
+        return ExFat(img, base, boot)
+    if boot[82:90] == b"FAT32   ":
+        return Fat32(img, base, boot)
+    raise FsError("CAM partition is neither exFAT nor FAT32")
+
+
+# --------------------------------------------------------------------------
+# Config, state
+# --------------------------------------------------------------------------
+
+def read_conf():
+    """KEY=value pairs from the first sentryusb.conf found (export/quotes
+    stripped; no shell evaluation)."""
+    conf = {}
+    for path in CONF_PATHS:
+        try:
+            with open(path, encoding="utf-8", errors="replace") as f:
+                for line in f:
+                    m = re.match(r"^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)=(.*)$", line)
+                    if not m:
+                        continue
+                    val = m.group(2).strip()
+                    if len(val) >= 2 and val[0] == val[-1] and val[0] in "'\"":
+                        val = val[1:-1]
+                    conf[m.group(1)] = val
+            break
+        except OSError:
+            continue
+    return conf
+
+
+def load_state(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data.get("seen"), dict):
+            return data
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def save_state(path, state):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(state, f)
+    os.replace(tmp, path)
+
+
+def scan_events(image_path):
+    """{"SentryClips/<name>", ...} currently on the cam disk. Raises on any
+    read/parse problem so the caller can skip the round."""
+    img = Image(image_path)
+    try:
+        fs = open_camfs(img)
+        found = set()
+        for kind in EVENT_DIRS:
+            try:
+                entries = fs.list_path("TeslaCam/" + kind)
+            except FileNotFoundError:
+                continue
+            for e in entries:
+                if e.is_dir and EVENT_NAME_RE.match(e.name):
+                    found.add(kind + "/" + e.name)
+        return found
+    finally:
+        img.close()
+
+
+def event_time(key):
+    """Event folder name YYYY-MM-DD_HH-MM-SS -> epoch seconds (local time)."""
+    return time.mktime(time.strptime(key.split("/", 1)[1], "%Y-%m-%d_%H-%M-%S"))
+
+
+def event_label(key):
+    kind, name = key.split("/", 1)
+    return "%s %s" % ("Sentry" if kind == "SentryClips" else "Saved",
+                      name.split("_", 1)[1].replace("-", ":"))
+
+
+def event_reason(fs, key):
+    """Short human reason from event.json, or None if the car wrote none."""
+    try:
+        data = json.loads(fs.read_file("TeslaCam/%s/event.json" % key).decode("utf-8", "replace"))
+    except (OSError, FsError, ValueError):
+        return None
+    reason = str(data.get("reason") or "").strip()
+    city = str(data.get("city") or "").strip()
+    reason = reason.replace("user_interaction_", "").replace("sentry_aware_", "") \
+                   .replace("_", " ").strip()
+    parts = [p for p in (reason, city) if p]
+    return ", ".join(parts) if parts else None
+
+
+# --------------------------------------------------------------------------
+# Settings (editable from the web page, stored in /mutable)
+# --------------------------------------------------------------------------
+
+# Set from the web page (stored in settings.json) or CLIP_NOTIFIER_IRIS_URL.
+DEFAULT_IRIS_URL = ""
+# Always these four, in 2x2 grid order: top-left, top-right, bottom-left, bottom-right.
+CAMERAS = ("front", "back", "left_repeater", "right_repeater")
+CAMERA_LABELS = {"front": "전면", "back": "후면", "left_repeater": "좌측",
+                 "right_repeater": "우측"}
+GRID_CAPTION = "↖전면 ↗후면 ↙좌측 ↘우측"
+CLIP_RE = re.compile(r"^(\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2})-([a-z_]+)\.mp4$")
+
+# size level -> (photo width or None, photo jpeg q, grid tile (w, h), grid kbps)
+# The merged video is 2x2 tiles: original 2560x1920, medium 1280x960, small 640x480.
+SIZE_PRESETS = {
+    "original": (None, 2, (1280, 960), 6000),
+    "medium":   (960, 5, (640, 480), 2500),
+    "small":    (640, 8, (320, 240), 900),
+}
+SIZE_ORDER = ("original", "medium", "small")
+
+SETTINGS_SPEC = {
+    # key: (kind, a, b) -- bool | num(min,max) | text(maxlen) | enum(choices) | list(choices)
+    "enabled":         ("bool", None, None),
+    "notify_sentry":   ("bool", None, None),
+    "notify_saved":    ("bool", None, None),
+    "poll":            ("num", 2, 300),
+    "quiet":           ("num", 0, 300),
+    "max_wait":        ("num", 5, 600),
+    "title":           ("text", 60, None),
+    "iris_url":        ("text", 500, None),
+    "iris_verify_tls": ("bool", None, None),
+    "progress":        ("bool", None, None),
+    "attach":          ("enum", ("photo", "video", "none"), None),
+    "size":            ("enum", SIZE_ORDER, None),
+    "video_seconds":   ("num", 5, 60),
+    "max_upload_mb":   ("num", 1, 100),
+    "file_wait":       ("num", 0, 300),
+    "power_check":     ("bool", None, None),
+    "power_interval":  ("num", 2, 600),
+    "power_cooldown":  ("num", 1, 120),
+}
+
+
+def default_settings():
+    env = os.environ.get
+    return {
+        "enabled": True,
+        "notify_sentry": True,
+        "notify_saved": True,
+        "poll": float(env("CLIP_NOTIFIER_POLL", 10)),
+        "quiet": float(env("CLIP_NOTIFIER_QUIET", 15)),
+        "max_wait": float(env("CLIP_NOTIFIER_MAX_WAIT", 40)),
+        "title": "",
+        "iris_url": env("CLIP_NOTIFIER_IRIS_URL", DEFAULT_IRIS_URL),
+        "iris_verify_tls": False,
+        "progress": True,
+        "attach": "photo",
+        "size": "medium",
+        "video_seconds": 20.0,
+        "max_upload_mb": 45.0,
+        "file_wait": 90.0,
+        "power_check": True,
+        "power_interval": 5.0,     # seconds between checks
+        "power_cooldown": 10.0,    # minutes without undervoltage before "recovered"
+    }
+
+
+def validate_settings(raw, base):
+    """Merge `raw` into a copy of `base`; raise ValueError on bad input.
+    Unknown keys in a stored file are dropped (older/newer versions)."""
+    if not isinstance(raw, dict):
+        raise ValueError("settings must be an object")
+    out = dict(base)
+    for key, val in raw.items():
+        if key not in SETTINGS_SPEC:
+            raise ValueError("unknown setting: %s" % key)
+        kind, a, b = SETTINGS_SPEC[key]
+        if kind == "bool":
+            if not isinstance(val, bool):
+                raise ValueError("%s must be true/false" % key)
+        elif kind == "num":
+            if isinstance(val, bool) or not isinstance(val, (int, float)):
+                raise ValueError("%s must be a number" % key)
+            val = float(val)
+            if not a <= val <= b:
+                raise ValueError("%s must be between %g and %g" % (key, a, b))
+        elif kind == "text":
+            if not isinstance(val, str):
+                raise ValueError("%s must be text" % key)
+            val = val.strip()
+            if len(val) > a:
+                raise ValueError("%s is longer than %d characters" % (key, a))
+            if key == "iris_url" and val and not re.match(r"^https?://", val):
+                raise ValueError("iris_url must start with http:// or https://")
+        elif kind == "enum":
+            if val not in a:
+                raise ValueError("%s must be one of %s" % (key, ", ".join(a)))
+        elif kind == "list":
+            if not isinstance(val, list) or any(v not in a for v in val):
+                raise ValueError("%s must be a list of %s" % (key, ", ".join(a)))
+            val = [c for c in a if c in val]
+        out[key] = val
+    return out
+
+
+# --------------------------------------------------------------------------
+# Iris webhook (Discord-style: JSON text, multipart for files)
+# --------------------------------------------------------------------------
+
+class SendError(Exception):
+    pass
+
+
+def _ssl_context(verify):
+    if verify:
+        return ssl.create_default_context()
+    ctx = ssl.create_default_context()
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+    return ctx
+
+
+def _post(url, verify, body, ctype, timeout):
+    if not url:
+        raise SendError("Iris 웹훅 주소가 설정되지 않았습니다")
+    req = urllib.request.Request(url, data=body, method="POST",
+                                 headers={"Content-Type": ctype, "User-Agent": "clip-notifier"})
+    ctx = _ssl_context(verify) if url.startswith("https://") else None
+    try:
+        with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:
+            resp.read()
+            return resp.status
+    except urllib.error.HTTPError as exc:
+        detail = exc.read(300).decode("utf-8", "replace")
+        try:
+            detail = json.loads(detail).get("error", detail)
+        except (ValueError, AttributeError):
+            pass
+        raise SendError("HTTP %d: %s" % (exc.code, detail)) from None
+    except (urllib.error.URLError, OSError) as exc:
+        raise SendError(str(getattr(exc, "reason", exc))) from None
+
+
+def iris_send_text(settings, text):
+    body = json.dumps({"content": text[:4900]}).encode("utf-8")
+    return _post(settings["iris_url"], settings["iris_verify_tls"], body,
+                 "application/json", 30)
+
+
+def iris_send_files(settings, text, files):
+    """files: [(filename, content_type, path)]"""
+    boundary = "----clipnotifier%x" % int(time.time() * 1000)
+    parts = [("--%s\r\nContent-Disposition: form-data; name=\"payload_json\"\r\n"
+              "Content-Type: application/json\r\n\r\n" % boundary).encode()
+             + json.dumps({"content": text[:4900]}).encode("utf-8") + b"\r\n"]
+    for i, (name, ctype, path) in enumerate(files):
+        with open(path, "rb") as f:
+            data = f.read()
+        parts.append(("--%s\r\nContent-Disposition: form-data; name=\"files[%d]\"; "
+                      "filename=\"%s\"\r\nContent-Type: %s\r\n\r\n"
+                      % (boundary, i, name, ctype)).encode() + data + b"\r\n")
+    parts.append(("--%s--\r\n" % boundary).encode())
+    return _post(settings["iris_url"], settings["iris_verify_tls"], b"".join(parts),
+                 "multipart/form-data; boundary=%s" % boundary, 300)
+
+
+# --------------------------------------------------------------------------
+# Clip selection and ffmpeg
+# --------------------------------------------------------------------------
+
+def list_clips(fs, key):
+    """{start_epoch: {camera: (name, size)}} for an event folder."""
+    clips = {}
+    for e in fs.list_path("TeslaCam/" + key):
+        m = CLIP_RE.match(e.name)
+        if e.is_dir or not m:
+            continue
+        start = time.mktime(time.strptime(m.group(1), "%Y-%m-%d_%H-%M-%S"))
+        clips.setdefault(start, {})[m.group(2)] = (e.name, e.size)
+    return clips
+
+
+def pick_clip(clips, t_event):
+    """Start time of the clip containing the event (latest start <= event),
+    else the newest clip."""
+    if not clips:
+        return None
+    starts = sorted(clips)
+    before = [s for s in starts if s <= t_event]
+    return before[-1] if before else starts[-1]
+
+
+def wait_for_clip(image_path, key, cameras, deadline, stop):
+    """Wait until the clip covering the event exists for the wanted cameras
+    and its sizes stopped changing. Returns (start, {camera: name}) or
+    (None, {}) when nothing usable appeared. Best effort at the deadline."""
+    t_event = event_time(key)
+    last_sizes = None
+    settled_since = None
+    best = (None, {})
+    while True:
+        try:
+            img = Image(image_path)
+            try:
+                clips = list_clips(open_camfs(img), key)
+            finally:
+                img.close()
+        except (OSError, FsError) as exc:
+            log("clip listing failed for %s: %s" % (key, exc))
+            clips = {}
+        start = pick_clip(clips, t_event)
+        cams = {c: clips[start][c] for c in cameras if c in clips[start]} if start is not None else {}
+        if cams:
+            sizes = {c: v[1] for c, v in cams.items()}
+            best = (start, {c: v[0] for c, v in cams.items()})
+            covers = t_event < start + 60
+            settled = sizes == last_sizes and all(sizes.values())
+            if settled:
+                settled_since = settled_since or time.time()
+                # A clip that ends before the event may still be followed
+                # by a newer one; give the car a little longer for that.
+                if covers or time.time() - settled_since >= 20:
+                    return best
+            else:
+                settled_since = None
+            last_sizes = sizes
+        if time.time() >= deadline or stop():
+            return best
+        time.sleep(5)
+
+
+def run_ffmpeg(args, timeout=240):
+    cmd = ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-y"] + args
+    try:
+        res = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                             timeout=timeout)
+    except FileNotFoundError:
+        raise SendError("ffmpeg가 설치되어 있지 않습니다") from None
+    except subprocess.TimeoutExpired:
+        raise SendError("ffmpeg 시간 초과") from None
+    if res.returncode != 0:
+        raise SendError("ffmpeg 실패: %s" % res.stderr.decode("utf-8", "replace").strip()[-300:])
+
+
+def clip_duration(src):
+    """Clip length in seconds (ffprobe); 60 when it cannot be read."""
+    try:
+        res = subprocess.run(
+            ["ffprobe", "-v", "error", "-show_entries", "format=duration",
+             "-of", "default=noprint_wrappers=1:nokey=1", src],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=30)
+        dur = float(res.stdout.decode().strip())
+        if dur > 0:
+            return dur
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        pass
+    return 60.0
+
+
+def clip_window(offset, seconds, duration):
+    """(start, length) of a `seconds` window centred on `offset`, kept inside
+    the clip. Events often fall after the end of the last saved clip."""
+    length = min(seconds, duration)
+    start = min(max(0.0, offset - seconds / 2), max(0.0, duration - length))
+    return start, length
+
+
+def make_photo(src, dst, offset, size):
+    width, q, _, _ = SIZE_PRESETS[size]
+    offset = min(offset, max(0.0, clip_duration(src) - 0.5))
+    vf = ["-vf", "scale=%d:-2" % width] if width else []
+    try:
+        run_ffmpeg(["-ss", "%.2f" % offset, "-i", src, "-frames:v", "1"] + vf
+                   + ["-q:v", str(q), dst], timeout=60)
+    except SendError:
+        pass
+    if not os.path.exists(dst) or os.path.getsize(dst) == 0:
+        # Offset past the end of a short clip: take the last frame instead.
+        run_ffmpeg(["-sseof", "-1", "-i", src, "-frames:v", "1"] + vf
+                   + ["-q:v", str(q), "-update", "1", dst], timeout=60)
+
+
+def make_grid_video(sources, dst, offset, seconds, size):
+    """Merge the four cameras into one 2x2 video (CAMERAS order). A missing
+    camera becomes a black tile."""
+    _, _, (tw, th), kbps = SIZE_PRESETS[size]
+    present = [sources[c] for c in CAMERAS if c in sources]
+    duration = min(clip_duration(p) for p in present)
+    start, length = clip_window(offset, seconds, duration)
+    args, labels, n = [], [], 0
+    filters = []
+    for cam in CAMERAS:
+        if cam in sources:
+            # Finite inputs everywhere: an endless source next to a video
+            # that yields no frames would never finish.
+            args += ["-ss", "%.2f" % start, "-t", "%.2f" % length, "-i", sources[cam]]
+            filters.append("[%d:v]scale=%d:%d:force_original_aspect_ratio=decrease,"
+                           "pad=%d:%d:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=30[v%d]"
+                           % (n, tw, th, tw, th, n))
+        else:
+            args += ["-f", "lavfi", "-t", "%.2f" % length, "-i",
+                     "color=c=black:s=%dx%d:r=30" % (tw, th)]
+            filters.append("[%d:v]setsar=1[v%d]" % (n, n))
+        labels.append("[v%d]" % n)
+        n += 1
+    # Tesla clips have no audio and KakaoTalk may reject video without one,
+    # so add a silent AAC track.
+    args += ["-f", "lavfi", "-t", "%.2f" % length, "-i", "anullsrc=r=44100:cl=mono"]
+    filters.append("%sxstack=inputs=4:layout=0_0|w0_0|0_h0|w0_h0,format=yuv420p[v]"
+                   % "".join(labels))
+    # Software x264 only: the Pi 4 hardware encoder (h264_v4l2m2m) wedged
+    # its kernel driver in testing ("bcm2835-codec: Mutex fail") and every
+    # later encode hung until reboot. ultrafast keeps a Pi 4 usable.
+    run_ffmpeg(args + ["-filter_complex", ";".join(filters),
+                       "-map", "[v]", "-map", "%d:a" % n, "-t", "%.2f" % length,
+                       "-c:v", "libx264", "-preset", "ultrafast",
+                       "-b:v", "%dk" % kbps, "-maxrate", "%dk" % (kbps * 3 // 2),
+                       "-bufsize", "%dk" % (kbps * 2), "-threads", "3",
+                       "-c:a", "aac", "-b:a", "32k", "-shortest",
+                       "-movflags", "+faststart", dst],
+               timeout=400)
+
+
+# --------------------------------------------------------------------------
+# Shared state between scanner, worker and web server
+# --------------------------------------------------------------------------
+
+class Shared:
+    def __init__(self, args):
+        self.args = args
+        self.lock = threading.Lock()
+        self.wake = threading.Event()
+        self.jobs = queue.Queue()
+        self.settings_path = os.path.join(os.path.dirname(args.state), "settings.json")
+        self.settings = default_settings()
+        try:
+            with open(self.settings_path, encoding="utf-8") as f:
+                stored = json.load(f)
+            stored = {k: v for k, v in stored.items() if k in SETTINGS_SPEC}
+            self.settings = validate_settings(stored, self.settings)
+        except FileNotFoundError:
+            pass
+        except (OSError, ValueError) as exc:
+            log("ignoring bad %s: %s" % (self.settings_path, exc))
+        self.status = {
+            "started": time.time(),
+            "last_scan": None,
+            "last_scan_ok": None,
+            "last_error": None,
+            "failures": 0,
+            "events_on_disk": 0,
+            "latest_event": None,
+            "pending": [],
+            "working": None,
+            "ffmpeg": shutil.which("ffmpeg") is not None,
+            "power": None,
+        }
+        self.history = []   # newest first: {"time", "message", "ok", "detail"}
+
+    def get_settings(self):
+        with self.lock:
+            return dict(self.settings)
+
+    def update_settings(self, raw):
+        if isinstance(raw, dict):  # an older open page may still send removed keys
+            raw = {k: v for k, v in raw.items() if k in SETTINGS_SPEC}
+        with self.lock:
+            new = validate_settings(raw, self.settings)
+            os.makedirs(os.path.dirname(self.settings_path), exist_ok=True)
+            tmp = self.settings_path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(new, f, indent=1)
+            os.replace(tmp, self.settings_path)
+            self.settings = new
+        log("settings updated: %s" % json.dumps(new))
+        self.wake.set()
+        return new
+
+    def add_history(self, message, ok, detail=""):
+        with self.lock:
+            self.history.insert(0, {"time": time.time(), "message": message,
+                                    "ok": ok, "detail": detail})
+            del self.history[50:]
+
+    def set_working(self, text):
+        with self.lock:
+            self.status["working"] = text
+
+    def snapshot(self):
+        with self.lock:
+            return {"settings": dict(self.settings), "status": dict(self.status),
+                    "history": list(self.history)}
+
+
+def human_size(n):
+    return "%.1fMB" % (n / 1048576) if n >= 1048576 else "%dKB" % max(1, round(n / 1024))
+
+
+def title_prefix(settings):
+    custom = settings.get("title") or ""
+    return "[%s] " % (custom or read_conf().get("NOTIFICATION_TITLE") or "SentryUSB")
+
+
+def send_text(shared, settings, text):
+    """Send one text message; log + record it. Returns True on success."""
+    try:
+        iris_send_text(settings, text)
+        shared.add_history(text, True)
+        log("sent: %s" % text.replace("\n", " | "))
+        return True
+    except SendError as exc:
+        shared.add_history(text, False, str(exc))
+        log("send failed (%s): %s" % (exc, text.replace("\n", " | ")))
+        return False
+
+
+# --------------------------------------------------------------------------
+# Worker: progress messages, file preparation, upload
+# --------------------------------------------------------------------------
+
+def worker(shared):
+    while True:
+        job = shared.jobs.get()
+        try:
+            if job[0] == "detected":
+                announce(shared, job[1])
+            elif job[0] == "process":
+                process(shared, job[1], test=job[2])
+            elif job[0] == "text":
+                send_text(shared, shared.get_settings(), job[1])
+        except Exception as exc:  # noqa: BLE001 - never kill the worker
+            log("worker error: %r" % exc)
+            shared.add_history("내부 오류", False, repr(exc))
+        finally:
+            shared.set_working(None)
+
+
+def announce(shared, keys):
+    s = shared.get_settings()
+    if not s["progress"]:
+        return
+    lines = ["🚨 %s이벤트 감지" % ("새 " if len(keys) == 1 else "%d건 " % len(keys))]
+    lines += ["• " + event_label(k) for k in sorted(keys)]
+    if s["attach"] != "none":
+        lines.append("파일이 저장되기를 기다리는 중…")
+    send_text(shared, s, title_prefix(s) + "\n".join(lines))
+
+
+def process(shared, keys, test=False):
+    s = shared.get_settings()
+    prefix = title_prefix(s) + ("[테스트] " if test else "")
+    keys = sorted(keys)
+    if s["attach"] == "none":
+        if not s["progress"] or test:
+            send_text(shared, s, prefix + "🚨 이벤트: " + ", ".join(event_label(k) for k in keys))
+        return
+    # Attach files for the newest few events; mention the rest.
+    for key in keys[-3:]:
+        process_event(shared, s, prefix, key)
+    if len(keys) > 3:
+        send_text(shared, s, prefix + "ℹ️ 파일 없이 넘어간 이벤트: "
+                  + ", ".join(event_label(k) for k in keys[:-3]))
+
+
+def process_event(shared, s, prefix, key):
+    label = event_label(key)
+    kind_label = "사진" if s["attach"] == "photo" else "영상"
+    cams = list(CAMERAS)
+    progress = s["progress"]
+    work = tempfile.mkdtemp(prefix="clip-notifier-")
+    try:
+        # 1. wait for the car to finish writing the clip
+        shared.set_working("%s: 파일 저장 대기" % label)
+        deadline = time.time() + s["file_wait"]
+        start, names = wait_for_clip(shared.args.image, key, cams, deadline,
+                                     lambda: False)
+        if start is None:
+            send_text(shared, s, prefix + "⚠️ %s: 영상 파일을 찾지 못해 텍스트로만 알립니다" % label)
+            return
+
+        # 2. copy clips out of the image
+        cam_text = ", ".join(CAMERA_LABELS.get(c, c) for c in CAMERAS if c in names)
+        missing = [CAMERA_LABELS[c] for c in CAMERAS if c not in names]
+        if missing:
+            cam_text += " (없음: %s)" % ", ".join(missing)
+        if s["attach"] == "video":
+            kind_label = "4분할 영상"
+        if progress:
+            send_text(shared, s, prefix + "🎞️ %s: %s %s 준비 중 (%s)"
+                      % (label, cam_text, kind_label,
+                         {"original": "원본", "medium": "보통", "small": "작게"}[s["size"]]))
+        shared.set_working("%s: 파일 추출" % label)
+        img = Image(shared.args.image)
+        try:
+            fs = open_camfs(img)
+            reason = event_reason(fs, key)
+            sources = {}
+            for cam, name in names.items():
+                dst = os.path.join(work, "src-%s.mp4" % cam)
+                fs.copy_file("TeslaCam/%s/%s" % (key, name), dst)
+                sources[cam] = dst
+        finally:
+            img.close()
+
+        # 3. convert (shrinking further if over the upload limit)
+        offset = max(0.0, event_time(key) - start)
+        limit = s["max_upload_mb"] * 1024 * 1024
+        size_levels = list(SIZE_ORDER[SIZE_ORDER.index(s["size"]):])
+        files = []
+        for level in size_levels:
+            shared.set_working("%s: %s 변환 (%s)" % (label, kind_label, level))
+            files = []
+            stamp = key.split("/", 1)[1]
+            if s["attach"] == "photo":
+                for cam in CAMERAS:
+                    if cam not in sources:
+                        continue
+                    out = os.path.join(work, "%s-%s.jpg" % (stamp, cam))
+                    make_photo(sources[cam], out, offset, level)
+                    files.append((os.path.basename(out), "image/jpeg", out))
+            else:
+                out = os.path.join(work, "%s-4cam.mp4" % stamp)
+                make_grid_video(sources, out, offset, s["video_seconds"], level)
+                files.append((os.path.basename(out), "video/mp4", out))
+            total = sum(os.path.getsize(f[2]) for f in files)
+            if total <= limit:
+                break
+            log("%s: %.1fMB over limit at size=%s" % (label, total / 1048576, level))
+        total = sum(os.path.getsize(f[2]) for f in files)
+        if total > limit:
+            send_text(shared, s, prefix + "⚠️ %s: 파일이 %.1fMB로 제한(%.0fMB)을 넘어 보내지 않았습니다"
+                      % (label, total / 1048576, s["max_upload_mb"]))
+            return
+
+        # 4. upload
+        if progress:
+            send_text(shared, s, prefix + "⬆️ %s: %s %d개 업로드 중 (%s)"
+                      % (label, kind_label, len(files), human_size(total)))
+        shared.set_working("%s: 업로드" % label)
+        caption = "✅ %s%s\n%s %s" % (label, " (%s)" % reason if reason else "",
+                                      cam_text, kind_label)
+        if s["attach"] == "video":
+            caption += "\n" + GRID_CAPTION
+        try:
+            iris_send_files(s, prefix + caption, files)
+            shared.add_history(prefix + caption, True, "파일 %d개, %s" % (len(files), human_size(total)))
+            log("uploaded %s: %d file(s) %s" % (label, len(files), human_size(total)))
+        except SendError as exc:
+            shared.add_history(prefix + caption, False, str(exc))
+            log("upload failed for %s: %s" % (label, exc))
+            send_text(shared, s, prefix + "❌ %s: 파일 전송 실패 (%s)" % (label, exc))
+    except SendError as exc:
+        send_text(shared, s, prefix + "❌ %s: 파일 준비 실패 (%s)" % (label, exc))
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+# --------------------------------------------------------------------------
+# Power (undervoltage) monitor
+# --------------------------------------------------------------------------
+
+# vcgencmd get_throttled bits: 0-3 = now, 16-19 = occurred since boot
+THROTTLE_BITS = {0: "전원 부족", 1: "CPU 클럭 제한", 2: "CPU 스로틀", 3: "온도 제한"}
+
+
+def _rpi_volt_alarm_path():
+    for h in sorted(os.listdir("/sys/class/hwmon")) if os.path.isdir("/sys/class/hwmon") else []:
+        base = os.path.join("/sys/class/hwmon", h)
+        try:
+            with open(os.path.join(base, "name")) as f:
+                if f.read().strip() == "rpi_volt":
+                    path = os.path.join(base, "in0_lcrit_alarm")
+                    if os.path.exists(path):
+                        return path
+        except OSError:
+            continue
+    return None
+
+
+def read_power(alarm_path):
+    """{"available", "undervoltage", "flags": int|None}; None fields when
+    the source is missing (not a Pi)."""
+    uv = None
+    if alarm_path:
+        try:
+            with open(alarm_path) as f:
+                uv = f.read().strip() == "1"
+        except OSError:
+            pass
+    flags = None
+    try:
+        res = subprocess.run(["vcgencmd", "get_throttled"], stdout=subprocess.PIPE,
+                             stderr=subprocess.DEVNULL, timeout=5)
+        m = re.search(r"throttled=(0x[0-9a-fA-F]+)", res.stdout.decode())
+        if m:
+            flags = int(m.group(1), 16)
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    if flags is not None and flags & 0x1:
+        uv = True
+    return {"available": uv is not None or flags is not None,
+            "undervoltage": bool(uv), "flags": flags}
+
+
+def describe_flags(flags, shift):
+    if flags is None:
+        return []
+    return [name for bit, name in THROTTLE_BITS.items() if flags & (1 << (bit + shift))]
+
+
+def power_monitor(shared):
+    while True:
+        try:
+            _power_loop(shared)
+        except Exception as exc:  # noqa: BLE001 - keep monitoring
+            log("power monitor error: %r" % exc)
+            time.sleep(30)
+
+
+def _power_loop(shared):
+    """Alert when undervoltage starts; while the supply keeps dipping only
+    count, and report recovery once it stayed fine for `power_cooldown`
+    minutes. The since-boot sticky bit catches dips shorter than a poll."""
+    alarm_path = _rpi_volt_alarm_path()
+    prev_uv = False
+    prev_sticky = None
+    in_alert = False
+    count = 0
+    first_at = last_at = 0.0
+    total = 0
+    while True:
+        s = shared.get_settings()
+        if not s["power_check"]:
+            with shared.lock:
+                shared.status["power"] = {"enabled": False}
+            in_alert = False
+            time.sleep(5)
+            continue
+        p = read_power(alarm_path)
+        now = time.time()
+        uv = p["undervoltage"]
+        sticky = bool(p["flags"] & 0x10000) if p["flags"] is not None else None
+        new_event = (uv and not prev_uv) or (
+            prev_sticky is False and sticky and not uv)  # dip between polls
+        if new_event:
+            count += 1
+            total += 1
+            last_at = now
+            log("undervoltage detected (flags=%s)" % (hex(p["flags"]) if p["flags"] is not None else "?"))
+            if not in_alert:
+                in_alert = True
+                first_at = now
+                extra = [n for n in describe_flags(p["flags"], 0) if n != "전원 부족"]
+                send_text(shared, s, title_prefix(s) + "⚡ Pi 전원 부족 감지 (%s)\n"
+                          "전압이 기준(약 4.63V) 아래로 떨어졌습니다. 전원 어댑터와 케이블을 확인하세요.%s"
+                          % (time.strftime("%H:%M:%S", time.localtime(now)),
+                             "\n현재: " + ", ".join(extra) if extra else ""))
+        if uv:
+            last_at = now
+        elif in_alert and now - last_at >= s["power_cooldown"] * 60:
+            send_text(shared, s, title_prefix(s) + "🔌 Pi 전원 정상화\n%s ~ %s 사이 전원 부족 %d회"
+                      % (time.strftime("%H:%M:%S", time.localtime(first_at)),
+                         time.strftime("%H:%M:%S", time.localtime(last_at)), count))
+            in_alert = False
+            count = 0
+        prev_uv = uv
+        if sticky is not None:
+            prev_sticky = sticky
+        with shared.lock:
+            shared.status["power"] = {
+                "enabled": True,
+                "available": p["available"],
+                "undervoltage": uv,
+                "flags": hex(p["flags"]) if p["flags"] is not None else None,
+                "now": describe_flags(p["flags"], 0),
+                "since_boot": describe_flags(p["flags"], 16),
+                "events": total,
+                "last_event": last_at or None,
+                "alert": in_alert,
+            }
+        time.sleep(s["power_interval"])
+
+
+# --------------------------------------------------------------------------
+# Service loop
+# --------------------------------------------------------------------------
+
+def run(args):
+    shared = Shared(args)
+    start_web(shared, args.web_bind, args.web_port)
+    threading.Thread(target=worker, args=(shared,), name="worker", daemon=True).start()
+    threading.Thread(target=power_monitor, args=(shared,), name="power", daemon=True).start()
+    s = shared.get_settings()
+    log("clip-notifier starting: image=%s poll=%ss quiet=%ss max_wait=%ss web=%s:%d"
+        % (args.image, s["poll"], s["quiet"], s["max_wait"], args.web_bind, args.web_port))
+
+    state = load_state(args.state)
+    pending = {}            # key -> first-seen time
+    last_new = 0.0
+    failures = 0
+
+    while True:
+        s = shared.get_settings()
+        now = time.time()
+        try:
+            if not os.path.exists(args.image):
+                raise FileNotFoundError("cam disk image not found: %s" % args.image)
+            current = scan_events(args.image)
+            if failures:
+                log("scan recovered after %d failure(s)" % failures)
+            failures = 0
+            with shared.lock:
+                shared.status.update(last_scan=now, last_scan_ok=True, failures=0,
+                                     events_on_disk=len(current),
+                                     latest_event=max(current, key=lambda k: k.split("/", 1)[1])
+                                     if current else None)
+        except Exception as exc:  # noqa: BLE001 - car may be mid-write
+            failures += 1
+            if failures in (1, 10) or failures % 360 == 0:
+                log("scan failed (%d in a row): %s" % (failures, exc))
+            with shared.lock:
+                shared.status.update(last_scan=now, last_scan_ok=False,
+                                     last_error=str(exc), failures=failures)
+            shared.wake.wait(s["poll"])
+            shared.wake.clear()
+            continue
+
+        if state is None:
+            state = {"seen": {k: now for k in current}}
+            save_state(args.state, state)
+            log("first run: recorded %d existing event(s) without notifying" % len(current))
+        else:
+            seen = state["seen"]
+            new = [k for k in current if k not in seen and k not in pending]
+            dirty = False
+            announced = []
+            for k in new:
+                kind = k.split("/", 1)[0]
+                wanted = s["enabled"] and (
+                    (kind == "SentryClips" and s["notify_sentry"])
+                    or (kind == "SavedClips" and s["notify_saved"]))
+                if wanted:
+                    pending[k] = now
+                    last_new = now
+                    announced.append(k)
+                    log("new event: %s" % k)
+                else:
+                    # Record without notifying so re-enabling cannot replay it.
+                    seen[k] = now
+                    dirty = True
+                    log("new event (notification off): %s" % k)
+            if announced:
+                shared.jobs.put(("detected", announced))
+            for k in current:
+                if k in seen:
+                    seen[k] = now
+            # Forget names gone for a long time (names are timestamps and
+            # never come back); a short disappearance is a partial scan.
+            for k in [k for k, t in seen.items() if now - t > args.forget_after]:
+                del seen[k]
+                dirty = True
+
+            if pending and (now - last_new >= s["quiet"]
+                            or now - min(pending.values()) >= s["max_wait"]):
+                keys = list(pending)
+                shared.jobs.put(("process", keys, False))
+                for k in keys:
+                    seen[k] = now
+                pending.clear()
+                dirty = True
+            if dirty:
+                save_state(args.state, state)
+
+        with shared.lock:
+            shared.status["pending"] = sorted(pending)
+        # Re-check sooner while a batch is waiting for its quiet period.
+        delay = s["poll"]
+        if pending:
+            due = min(last_new + s["quiet"], min(pending.values()) + s["max_wait"])
+            delay = max(1.0, min(delay, due - time.time()))
+        shared.wake.wait(delay)
+        shared.wake.clear()
+
+
+# --------------------------------------------------------------------------
+# Web settings page
+# --------------------------------------------------------------------------
+
+PAGE = r"""<!doctype html>
+<html lang="ko"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Clip Notifier</title>
+<style>
+:root{color-scheme:light dark;--bg:#f6f7f9;--card:#fff;--fg:#1d2330;--mute:#6b7280;--line:#e3e6eb;--acc:#2563eb;--ok:#15803d;--bad:#b91c1c}
+@media (prefers-color-scheme:dark){:root{--bg:#0f1115;--card:#181b21;--fg:#e6e8ec;--mute:#9aa1ad;--line:#2a2f38;--acc:#60a5fa;--ok:#4ade80;--bad:#f87171}}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif}
+main{max-width:680px;margin:0 auto;padding:20px 16px 48px}h1{font-size:20px;margin:4px 0 16px}
+h2{font-size:13px;text-transform:uppercase;letter-spacing:.05em;color:var(--mute);margin:0 0 10px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:16px;margin-bottom:14px}
+.row{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:8px 0;border-top:1px solid var(--line)}
+.card>.row:first-of-type{border-top:0}.row>label{flex:1}.hint{display:block;color:var(--mute);font-size:12.5px}
+input[type=number],input[type=text],select{padding:6px 8px;border:1px solid var(--line);border-radius:8px;background:transparent;color:inherit;font:inherit}
+input[type=number]{width:100px;text-align:right}input[type=text]{width:200px}input.wide{width:100%;margin-top:6px}
+select{min-width:150px}select option{background:var(--card)}
+input[type=checkbox]{width:20px;height:20px;accent-color:var(--acc)}
+.cams{display:flex;flex-wrap:wrap;gap:6px 14px;justify-content:flex-end}.cams label{display:flex;align-items:center;gap:5px;font-size:14px}
+.stack{flex-direction:column;align-items:stretch}
+button{font:inherit;padding:8px 16px;border-radius:8px;border:1px solid var(--line);background:transparent;color:inherit;cursor:pointer}
+button.primary{background:var(--acc);border-color:var(--acc);color:#fff}.actions{display:flex;flex-wrap:wrap;gap:8px;justify-content:flex-end;margin-top:4px}
+dl{display:grid;grid-template-columns:auto 1fr;gap:4px 16px;margin:0}dt{color:var(--mute)}dd{margin:0;word-break:break-word}
+.ok{color:var(--ok)}.bad{color:var(--bad)}#msg{min-height:1.5em;font-size:13.5px;text-align:right;margin-top:8px}
+.hist{border-top:1px solid var(--line);padding:8px 0;white-space:pre-wrap;font-size:13.5px;word-break:break-word}.hist:first-child{border-top:0}
+.hist time{color:var(--mute);font-size:12.5px;display:block}
+</style></head><body><main>
+<h1>Clip Notifier</h1>
+<form id="f">
+<section class="card"><h2>감지</h2>
+<div class="row"><label for="enabled">알림 켜기</label><input type="checkbox" id="enabled"></div>
+<div class="row"><label for="notify_sentry">SentryClips<span class="hint">감시 모드 이벤트</span></label><input type="checkbox" id="notify_sentry"></div>
+<div class="row"><label for="notify_saved">SavedClips<span class="hint">수동 저장, 경적 저장 등</span></label><input type="checkbox" id="notify_saved"></div>
+<div class="row"><label for="poll">확인 주기 (초)<span class="hint">디스크를 읽는 간격, 2–300</span></label><input type="number" id="poll" min="2" max="300" step="1"></div>
+<div class="row"><label for="quiet">묶음 대기 (초)<span class="hint">이어지는 이벤트를 모으는 시간, 0–300</span></label><input type="number" id="quiet" min="0" max="300" step="1"></div>
+<div class="row"><label for="max_wait">최대 대기 (초)<span class="hint">첫 감지 후 이 시간이 지나면 파일 처리 시작, 5–600</span></label><input type="number" id="max_wait" min="5" max="600" step="1"></div>
+</section>
+<section class="card"><h2>Iris 전송</h2>
+<div class="row stack"><label for="iris_url">웹훅 주소<span class="hint">https://서버:5443/api/webhooks/카카오톡_방_ID</span></label><input type="text" class="wide" id="iris_url" maxlength="500"></div>
+<div class="row"><label for="iris_verify_tls">인증서 검증<span class="hint">자체 서명 인증서를 쓰는 서버면 끄세요</span></label><input type="checkbox" id="iris_verify_tls"></div>
+<div class="row"><label for="progress">단계별 진행 알림<span class="hint">감지 → 준비 → 업로드 → 완료를 각각 알림</span></label><input type="checkbox" id="progress"></div>
+<div class="row"><label for="title">알림 머리말<span class="hint">비우면 SentryUSB 설정의 제목 사용</span></label><input type="text" id="title" maxlength="60"></div>
+</section>
+<section class="card"><h2>첨부 파일</h2>
+<div class="row"><label for="attach">보낼 파일</label><select id="attach"><option value="photo">사진 (이벤트 시점)</option><option value="video">영상 클립</option><option value="none">보내지 않음</option></select></div>
+<div class="row"><label>카메라<span class="hint">사진은 4장, 영상은 4분할 1개 (↖전면 ↗후면 ↙좌측 ↘우측)</span></label><span>전면 · 후면 · 좌측 · 우측</span></div>
+<div class="row"><label for="size">파일 크기<span class="hint">사진: 원본 / 960px / 640px · 4분할 영상: 2560×1920 / 1280×960 / 640×480</span></label><select id="size"><option value="original">원본</option><option value="medium">보통</option><option value="small">작게</option></select></div>
+<div class="row"><label for="video_seconds">영상 길이 (초)<span class="hint">이벤트 시점 앞뒤로 자를 길이, 5–60</span></label><input type="number" id="video_seconds" min="5" max="60" step="1"></div>
+<div class="row"><label for="max_upload_mb">최대 전송 크기 (MB)<span class="hint">넘으면 한 단계씩 더 줄여 봄, 1–100</span></label><input type="number" id="max_upload_mb" min="1" max="100" step="1"></div>
+<div class="row"><label for="file_wait">파일 저장 대기 (초)<span class="hint">차가 클립 쓰기를 마칠 때까지 기다리는 최대 시간, 0–300</span></label><input type="number" id="file_wait" min="0" max="300" step="1"></div>
+</section>
+<section class="card"><h2>전원 감시</h2>
+<div class="row"><label for="power_check">전원 부족 알림<span class="hint">전압이 떨어지면 바로 알리고, 안정되면 횟수를 요약</span></label><input type="checkbox" id="power_check"></div>
+<div class="row"><label for="power_interval">확인 주기 (초)<span class="hint">2–600</span></label><input type="number" id="power_interval" min="2" max="600" step="1"></div>
+<div class="row"><label for="power_cooldown">정상화 판단 (분)<span class="hint">이 시간 동안 다시 안 떨어지면 정상화 알림, 1–120</span></label><input type="number" id="power_cooldown" min="1" max="120" step="1"></div>
+</section>
+<div class="card">
+<div class="actions"><button type="button" id="test">텍스트 테스트</button><button type="button" id="testev">최근 이벤트로 테스트</button><button class="primary" type="submit">저장</button></div>
+<div id="msg"></div>
+</div>
+</form>
+<section class="card"><h2>상태</h2><dl id="st"></dl></section>
+<section class="card"><h2>최근 전송</h2><div id="hist"></div></section>
+</main><script>
+const $=id=>document.getElementById(id);
+const LABEL={front:"전면",back:"후면",left_repeater:"좌측",right_repeater:"우측",left_pillar:"좌측 필러",right_pillar:"우측 필러"};
+const bools=["enabled","notify_sentry","notify_saved","iris_verify_tls","progress","power_check"],nums=["poll","quiet","max_wait","video_seconds","max_upload_mb","file_wait","power_interval","power_cooldown"],texts=["title","iris_url"],sels=["attach","size"];
+let loaded=false;
+const fmt=t=>t?new Date(t*1000).toLocaleString():"–";
+function say(text,ok){const m=$("msg");m.textContent=text;m.className=ok?"ok":"bad"}
+function esc(s){return String(s).replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]))}
+function powerRow(p){
+  if(!p)return `<dt>전원</dt><dd>확인 중…</dd>`;
+  if(!p.enabled)return `<dt>전원</dt><dd>감시 꺼짐</dd>`;
+  if(!p.available)return `<dt>전원</dt><dd class="bad">상태를 읽을 수 없음</dd>`;
+  let h=`<dt>전원</dt><dd>${p.undervoltage?'<span class="bad">전원 부족</span>':'<span class="ok">정상</span>'}`+
+    (p.now.filter(x=>x!=="전원 부족").length?` · <span class="bad">${esc(p.now.filter(x=>x!=="전원 부족").join(", "))}</span>`:"")+
+    (p.flags?` <span class="hint" style="display:inline">(${esc(p.flags)})</span>`:"")+`</dd>`;
+  h+=`<dt>부팅 후 기록</dt><dd>${p.since_boot.length?'<span class="bad">'+esc(p.since_boot.join(", "))+'</span>':"없음"}</dd>`;
+  h+=`<dt>감지 횟수</dt><dd>${p.events}회${p.last_event?" · 마지막 "+fmt(p.last_event):""} (서비스 시작 후)</dd>`;
+  return h;
+}
+function load(d){
+  const s=d.settings;
+  for(const k of bools)$(k).checked=s[k];for(const k of nums)$(k).value=s[k];for(const k of texts)$(k).value=s[k];for(const k of sels)$(k).value=s[k];
+}
+async function refresh(){
+  const r=await fetch("api/status");const d=await r.json();
+  if(!loaded){load(d);loaded=true}
+  const s=d.status;
+  $("st").innerHTML=
+    `<dt>마지막 확인</dt><dd>${fmt(s.last_scan)} ${s.last_scan_ok===false?'<span class="bad">실패</span>':s.last_scan_ok?'<span class="ok">정상</span>':""}</dd>`+
+    `<dt>디스크의 이벤트</dt><dd>${s.events_on_disk}개${s.latest_event?" · 최근 "+esc(s.latest_event):""}</dd>`+
+    `<dt>처리 중</dt><dd>${s.working?esc(s.working):"없음"}</dd>`+
+    `<dt>발송 대기</dt><dd>${s.pending.length?esc(s.pending.join(", ")):"없음"}</dd>`+
+    `<dt>ffmpeg</dt><dd>${s.ffmpeg?'<span class="ok">설치됨</span>':'<span class="bad">없음 (첨부 불가)</span>'}</dd>`+
+    powerRow(s.power)+
+    (s.failures?`<dt>연속 실패</dt><dd class="bad">${s.failures}회: ${esc(s.last_error||"")}</dd>`:"")+
+    `<dt>서비스 시작</dt><dd>${fmt(s.started)}</dd>`;
+  $("hist").innerHTML=d.history.length?d.history.map(h=>`<div class="hist"><time>${fmt(h.time)} ${h.ok?'<span class="ok">전송됨</span>':'<span class="bad">실패</span>'}${h.detail?" · "+esc(h.detail):""}</time>${esc(h.message)}</div>`).join(""):'<div class="hint">서비스가 시작된 뒤 보낸 메시지가 없습니다.</div>';
+}
+function collect(){
+  const b={};
+  for(const k of bools)b[k]=$(k).checked;for(const k of nums)b[k]=Number($(k).value);for(const k of texts)b[k]=$(k).value;for(const k of sels)b[k]=$(k).value;
+  return b;
+}
+async function post(path,body){
+  const r=await fetch(path,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body||{})});
+  let d={};try{d=await r.json()}catch(e){}
+  return [r.ok,d];
+}
+$("f").addEventListener("submit",async e=>{
+  e.preventDefault();const [ok,d]=await post("api/settings",collect());
+  say(ok?"저장했습니다. 바로 적용됩니다.":"저장 실패: "+d.error,ok);refresh();
+});
+$("test").addEventListener("click",async()=>{
+  say("보내는 중…",true);const [ok,d]=await post("api/test");
+  say(d.ok?"테스트 메시지를 보냈습니다.":"전송 실패: "+(d.error||""),d.ok);refresh();
+});
+$("testev").addEventListener("click",async()=>{
+  const [ok,d]=await post("api/test-event");
+  say(ok?`${d.event} 이벤트로 테스트를 시작했습니다. 진행 상황은 아래에 표시됩니다.`:"시작 실패: "+d.error,ok);refresh();
+});
+refresh();setInterval(refresh,3000);
+</script></body></html>
+"""
+
+
+def start_web(shared, bind, port):
+    class Handler(http.server.BaseHTTPRequestHandler):
+        server_version = "clip-notifier"
+
+        def log_message(self, fmt, *a):  # keep the journal quiet
+            pass
+
+        def _send(self, code, body, ctype="application/json; charset=utf-8"):
+            data = body if isinstance(body, bytes) else json.dumps(body).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(data)
+
+        def do_GET(self):
+            path = self.path.split("?", 1)[0]
+            if path in ("/", "/index.html"):
+                self._send(200, PAGE.encode("utf-8"), "text/html; charset=utf-8")
+            elif path == "/api/status":
+                self._send(200, shared.snapshot())
+            else:
+                self._send(404, {"error": "not found"})
+
+        def do_POST(self):
+            path = self.path.split("?", 1)[0]
+            length = int(self.headers.get("Content-Length") or 0)
+            if length > 16384:
+                self._send(413, {"error": "request too large"})
+                return
+            body = self.rfile.read(length)
+            if path == "/api/settings":
+                try:
+                    self._send(200, {"settings": shared.update_settings(json.loads(body or b"{}"))})
+                except ValueError as exc:
+                    self._send(400, {"error": str(exc)})
+            elif path == "/api/test":
+                s = shared.get_settings()
+                text = title_prefix(s) + "clip-notifier 테스트 메시지"
+                try:
+                    iris_send_text(s, text)
+                    shared.add_history(text, True)
+                    self._send(200, {"ok": True})
+                except SendError as exc:
+                    shared.add_history(text, False, str(exc))
+                    self._send(200, {"ok": False, "error": str(exc)})
+            elif path == "/api/test-event":
+                latest = shared.snapshot()["status"]["latest_event"]
+                if not latest:
+                    self._send(400, {"error": "디스크에 이벤트가 없습니다"})
+                    return
+                shared.jobs.put(("process", [latest], True))
+                self._send(200, {"event": latest})
+            else:
+                self._send(404, {"error": "not found"})
+
+    server = http.server.ThreadingHTTPServer((bind, port), Handler)
+    server.daemon_threads = True
+    threading.Thread(target=server.serve_forever, name="web", daemon=True).start()
+    return server
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    p.add_argument("--image", default=os.environ.get("CLIP_NOTIFIER_IMAGE", DEFAULT_IMAGE))
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    r = sub.add_parser("run")
+    r.add_argument("--state", default=os.environ.get("CLIP_NOTIFIER_STATE", DEFAULT_STATE))
+    r.add_argument("--forget-after", type=float, default=7 * 86400)
+    r.add_argument("--web-bind", default=os.environ.get("CLIP_NOTIFIER_WEB_BIND", "0.0.0.0"))
+    r.add_argument("--web-port", type=int, default=int(os.environ.get("CLIP_NOTIFIER_WEB_PORT", 8091)))
+
+    ls = sub.add_parser("ls")
+    ls.add_argument("path", nargs="?", default="")
+    cat = sub.add_parser("cat")
+    cat.add_argument("path")
+    sub.add_parser("scan")
+    t = sub.add_parser("test-notify")
+    t.add_argument("--url", default=os.environ.get("CLIP_NOTIFIER_IRIS_URL", DEFAULT_IRIS_URL))
+
+    args = p.parse_args()
+    if args.cmd == "run":
+        run(args)
+    elif args.cmd == "ls":
+        img = Image(args.image)
+        try:
+            fs = open_camfs(img)
+            print("# %s" % type(fs).__name__)
+            for e in sorted(fs.list_path(args.path), key=lambda e: e.name):
+                print("%s %12d %s" % ("d" if e.is_dir else "-", e.size, e.name))
+        finally:
+            img.close()
+    elif args.cmd == "cat":
+        img = Image(args.image)
+        try:
+            sys.stdout.buffer.write(open_camfs(img).read_file(args.path))
+        finally:
+            img.close()
+    elif args.cmd == "scan":
+        for k in sorted(scan_events(args.image)):
+            print(k)
+    elif args.cmd == "test-notify":
+        s = default_settings()
+        s["iris_url"] = args.url
+        try:
+            iris_send_text(s, title_prefix(s) + "clip-notifier 테스트 메시지")
+            print("sent")
+        except SendError as exc:
+            print("failed: %s" % exc)
+            sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()

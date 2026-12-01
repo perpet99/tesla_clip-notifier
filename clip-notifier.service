@@ -1,0 +1,18 @@
+[Unit]
+Description=Notify on new TeslaCam SentryClips/SavedClips events
+After=network-online.target sentryusb.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 /opt/clip-notifier/clip_notifier.py run
+# Optional overrides (seconds): CLIP_NOTIFIER_POLL, CLIP_NOTIFIER_QUIET,
+# CLIP_NOTIFIER_MAX_WAIT, CLIP_NOTIFIER_IMAGE, CLIP_NOTIFIER_STATE
+EnvironmentFile=-/mutable/clip-notifier/env
+Restart=always
+RestartSec=15
+Nice=10
+IOSchedulingClass=idle
+
+[Install]
+WantedBy=multi-user.target
