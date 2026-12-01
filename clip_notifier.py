@@ -543,6 +543,7 @@ SETTINGS_SPEC = {
     "video_seconds":   ("num", 5, 60),
     "max_upload_mb":   ("num", 1, 100),
     "file_wait":       ("num", 0, 300),
+    "ffmpeg_cpu":      ("enum", ("max", "3", "2", "1"), None),
     "power_check":     ("bool", None, None),
     "power_interval":  ("num", 2, 600),
     "power_cooldown":  ("num", 1, 120),
@@ -570,6 +571,7 @@ def default_settings():
         "video_seconds": 20.0,
         "max_upload_mb": 45.0,
         "file_wait": 90.0,
+        "ffmpeg_cpu": "2",         # cores ffmpeg may use: "max", "3", "2", "1"
         "power_check": True,
         "power_interval": 5.0,     # seconds between checks
         "power_cooldown": 10.0,    # minutes without undervoltage before "recovered"
@@ -742,8 +744,28 @@ def wait_for_clip(image_path, key, cameras, deadline, stop):
         time.sleep(5)
 
 
-def run_ffmpeg(args, timeout=240):
+def cpu_threads(cpu):
+    """Thread count for a CPU limit setting ("max" keeps the old 3)."""
+    return 3 if cpu == "max" else int(cpu)
+
+
+def _cpu_limited(cmd, cpu):
+    """Run `cmd` in a transient systemd scope with CPUQuota=<cores>*100%.
+    The kernel enforces the cap, so a 4-camera merge cannot saturate the
+    Pi (and its weak power supply) while the car is recording. Falls back
+    to running directly where systemd-run is unavailable or not root."""
+    if (cpu == "max" or not hasattr(os, "geteuid") or os.geteuid() != 0
+            or not shutil.which("systemd-run")):
+        return cmd
+    return ["systemd-run", "--scope", "--quiet", "--collect",
+            "-p", "CPUQuota=%d%%" % (int(cpu) * 100), "--"] + cmd
+
+
+def run_ffmpeg(args, timeout=240, cpu="max"):
     cmd = ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-y"] + args
+    if cpu != "max":
+        timeout = int(timeout * 3 / int(cpu))  # a lower cap takes longer
+    cmd = _cpu_limited(cmd, cpu)
     try:
         res = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
                              timeout=timeout)
@@ -778,22 +800,22 @@ def clip_window(offset, seconds, duration):
     return start, length
 
 
-def make_photo(src, dst, offset, size):
+def make_photo(src, dst, offset, size, cpu="max"):
     width, q, _, _ = SIZE_PRESETS[size]
     offset = min(offset, max(0.0, clip_duration(src) - 0.5))
     vf = ["-vf", "scale=%d:-2" % width] if width else []
     try:
         run_ffmpeg(["-ss", "%.2f" % offset, "-i", src, "-frames:v", "1"] + vf
-                   + ["-q:v", str(q), dst], timeout=60)
+                   + ["-q:v", str(q), dst], timeout=60, cpu=cpu)
     except SendError:
         pass
     if not os.path.exists(dst) or os.path.getsize(dst) == 0:
         # Offset past the end of a short clip: take the last frame instead.
         run_ffmpeg(["-sseof", "-1", "-i", src, "-frames:v", "1"] + vf
-                   + ["-q:v", str(q), "-update", "1", dst], timeout=60)
+                   + ["-q:v", str(q), "-update", "1", dst], timeout=60, cpu=cpu)
 
 
-def make_grid_video(sources, dst, offset, seconds, size):
+def make_grid_video(sources, dst, offset, seconds, size, cpu="max"):
     """Merge the four cameras into one 2x2 video (CAMERAS order). A missing
     camera becomes a black tile."""
     _, _, (tw, th), kbps = SIZE_PRESETS[size]
@@ -802,11 +824,16 @@ def make_grid_video(sources, dst, offset, seconds, size):
     start, length = clip_window(offset, seconds, duration)
     args, labels, n = [], [], 0
     filters = []
+    threads = cpu_threads(cpu)
+    # Decoding the four 1280x960 inputs is most of the work; under a CPU
+    # cap, fewer decoder threads avoid pointless contention.
+    dec_threads = [] if cpu == "max" else ["-threads", str(threads)]
     for cam in CAMERAS:
         if cam in sources:
             # Finite inputs everywhere: an endless source next to a video
             # that yields no frames would never finish.
-            args += ["-ss", "%.2f" % start, "-t", "%.2f" % length, "-i", sources[cam]]
+            args += dec_threads + ["-ss", "%.2f" % start, "-t", "%.2f" % length,
+                                   "-i", sources[cam]]
             filters.append("[%d:v]scale=%d:%d:force_original_aspect_ratio=decrease,"
                            "pad=%d:%d:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=30[v%d]"
                            % (n, tw, th, tw, th, n))
@@ -824,14 +851,15 @@ def make_grid_video(sources, dst, offset, seconds, size):
     # Software x264 only: the Pi 4 hardware encoder (h264_v4l2m2m) wedged
     # its kernel driver in testing ("bcm2835-codec: Mutex fail") and every
     # later encode hung until reboot. ultrafast keeps a Pi 4 usable.
-    run_ffmpeg(args + ["-filter_complex", ";".join(filters),
+    run_ffmpeg(args + ["-filter_complex_threads", str(threads),
+                       "-filter_complex", ";".join(filters),
                        "-map", "[v]", "-map", "%d:a" % n, "-t", "%.2f" % length,
                        "-c:v", "libx264", "-preset", "ultrafast",
                        "-b:v", "%dk" % kbps, "-maxrate", "%dk" % (kbps * 3 // 2),
-                       "-bufsize", "%dk" % (kbps * 2), "-threads", "3",
+                       "-bufsize", "%dk" % (kbps * 2), "-threads", str(threads),
                        "-c:a", "aac", "-b:a", "32k", "-shortest",
                        "-movflags", "+faststart", dst],
-               timeout=400)
+               timeout=400, cpu=cpu)
 
 
 # --------------------------------------------------------------------------
@@ -1032,11 +1060,11 @@ def process_event(shared, s, prefix, key):
                     if cam not in sources:
                         continue
                     out = os.path.join(work, "%s-%s.jpg" % (stamp, cam))
-                    make_photo(sources[cam], out, offset, level)
+                    make_photo(sources[cam], out, offset, level, s["ffmpeg_cpu"])
                     files.append((os.path.basename(out), "image/jpeg", out))
             else:
                 out = os.path.join(work, "%s-4cam.mp4" % stamp)
-                make_grid_video(sources, out, offset, s["video_seconds"], level)
+                make_grid_video(sources, out, offset, s["video_seconds"], level, s["ffmpeg_cpu"])
                 files.append((os.path.basename(out), "video/mp4", out))
             total = sum(os.path.getsize(f[2]) for f in files)
             if total <= limit:
@@ -1520,6 +1548,7 @@ dl{display:grid;grid-template-columns:auto 1fr;gap:4px 16px;margin:0}dt{color:va
 <div class="row"><label for="attach">보낼 파일</label><select id="attach"><option value="video">영상 클립 (4분할)</option><option value="photo">사진 (이벤트 시점)</option><option value="none">보내지 않음</option></select></div>
 <div class="row"><label>카메라<span class="hint">사진은 4장, 영상은 4분할 1개 (↖전면 ↗후면 ↙좌측 ↘우측)</span></label><span>전면 · 후면 · 좌측 · 우측</span></div>
 <div class="row"><label for="size">파일 크기<span class="hint">사진: 원본 / 960px / 640px · 4분할 영상: 2560×1920 / 1280×960 / 640×480</span></label><select id="size"><option value="original">원본</option><option value="medium">보통</option><option value="small">작게</option></select></div>
+<div class="row"><label for="ffmpeg_cpu">영상 변환 CPU 제한<span class="hint">4코어 중 ffmpeg가 쓸 최대치. 낮추면 변환은 느려지지만 전력 소모와 전원 부족 위험이 줄어듭니다 (Pi 4, 보통·20초 실측: 제한 없음 약 40초, 2코어 약 100초)</span></label><select id="ffmpeg_cpu"><option value="max">제한 없음</option><option value="3">3코어 (75%)</option><option value="2">2코어 (50%)</option><option value="1">1코어 (25%)</option></select></div>
 <div class="row"><label for="video_seconds">영상 길이 (초)<span class="hint">이벤트 시점 앞뒤로 자를 길이, 5–60</span></label><input type="number" id="video_seconds" min="5" max="60" step="1"></div>
 <div class="row"><label for="max_upload_mb">최대 전송 크기 (MB)<span class="hint">넘으면 한 단계씩 더 줄여 봄, 1–100</span></label><input type="number" id="max_upload_mb" min="1" max="100" step="1"></div>
 <div class="row"><label for="file_wait">파일 저장 대기 (초)<span class="hint">차가 클립 쓰기를 마칠 때까지 기다리는 최대 시간, 0–300</span></label><input type="number" id="file_wait" min="0" max="300" step="1"></div>
@@ -1543,7 +1572,7 @@ dl{display:grid;grid-template-columns:auto 1fr;gap:4px 16px;margin:0}dt{color:va
 </main><script>
 const $=id=>document.getElementById(id);
 const LABEL={front:"전면",back:"후면",left_repeater:"좌측",right_repeater:"우측",left_pillar:"좌측 필러",right_pillar:"우측 필러"};
-const bools=["enabled","notify_sentry","notify_saved","encrypt_notify","iris_verify_tls","progress","power_check","net_notify"],nums=["poll","quiet","max_wait","video_seconds","max_upload_mb","file_wait","power_interval","power_cooldown","net_interval"],texts=["title","iris_url"],sels=["attach","size"];
+const bools=["enabled","notify_sentry","notify_saved","encrypt_notify","iris_verify_tls","progress","power_check","net_notify"],nums=["poll","quiet","max_wait","video_seconds","max_upload_mb","file_wait","power_interval","power_cooldown","net_interval"],texts=["title","iris_url"],sels=["attach","size","ffmpeg_cpu"];
 let loaded=false;
 const fmt=t=>t?new Date(t*1000).toLocaleString():"–";
 function say(text,ok){const m=$("msg");m.textContent=text;m.className=ok?"ok":"bad"}
