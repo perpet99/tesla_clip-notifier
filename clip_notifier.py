@@ -527,7 +527,7 @@ def default_settings():
         "iris_url": env("CLIP_NOTIFIER_IRIS_URL", DEFAULT_IRIS_URL),
         "iris_verify_tls": False,
         "progress": True,
-        "attach": "photo",
+        "attach": "video",
         "size": "medium",
         "video_seconds": 20.0,
         "max_upload_mb": 45.0,
@@ -1430,7 +1430,7 @@ dl{display:grid;grid-template-columns:auto 1fr;gap:4px 16px;margin:0}dt{color:va
 <div class="row"><label for="title">알림 머리말<span class="hint">비우면 SentryUSB 설정의 제목 사용</span></label><input type="text" id="title" maxlength="60"></div>
 </section>
 <section class="card"><h2>첨부 파일</h2>
-<div class="row"><label for="attach">보낼 파일</label><select id="attach"><option value="photo">사진 (이벤트 시점)</option><option value="video">영상 클립</option><option value="none">보내지 않음</option></select></div>
+<div class="row"><label for="attach">보낼 파일</label><select id="attach"><option value="video">영상 클립 (4분할)</option><option value="photo">사진 (이벤트 시점)</option><option value="none">보내지 않음</option></select></div>
 <div class="row"><label>카메라<span class="hint">사진은 4장, 영상은 4분할 1개 (↖전면 ↗후면 ↙좌측 ↘우측)</span></label><span>전면 · 후면 · 좌측 · 우측</span></div>
 <div class="row"><label for="size">파일 크기<span class="hint">사진: 원본 / 960px / 640px · 4분할 영상: 2560×1920 / 1280×960 / 640×480</span></label><select id="size"><option value="original">원본</option><option value="medium">보통</option><option value="small">작게</option></select></div>
 <div class="row"><label for="video_seconds">영상 길이 (초)<span class="hint">이벤트 시점 앞뒤로 자를 길이, 5–60</span></label><input type="number" id="video_seconds" min="5" max="60" step="1"></div>
