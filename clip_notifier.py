@@ -1434,6 +1434,27 @@ def route_info(host):
     return dev, "유선 (%s)" % dev
 
 
+def settings_page_urls(port):
+    """Links to this web page: <hostname>.local plus each global IPv4
+    address with its interface (Wi-Fi / LTE dongle / ...)."""
+    urls = []
+    try:
+        urls.append("http://%s.local:%d/" % (socket.gethostname(), port))
+    except OSError:
+        pass
+    try:
+        out = subprocess.run(["ip", "-4", "-o", "addr", "show", "scope", "global"],
+                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                             timeout=5).stdout.decode()
+        for line in out.splitlines():
+            parts = line.split()
+            if len(parts) >= 4 and parts[2] == "inet":
+                urls.append("http://%s:%d/ (%s)" % (parts[3].split("/")[0], port, parts[1]))
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    return urls
+
+
 def human_duration(sec):
     sec = int(sec)
     if sec < 60:
@@ -1492,6 +1513,9 @@ def _net_loop(shared):
                     if failed:
                         text += "\n그동안 전송 실패 %d건" % failed
                 text += "\n버전: %s" % VERSION
+                links = settings_page_urls(getattr(shared.args, "web_port", 8091))
+                if links:
+                    text += "\n설정 페이지:\n" + "\n".join(links)
                 log("connectivity: webhook reachable via %s" % route)
                 send_text(shared, s, title_prefix(s) + text)
             online, fails, offline_since = True, 0, None
