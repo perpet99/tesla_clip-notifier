@@ -422,9 +422,15 @@ def save_state(path, state):
     os.replace(tmp, path)
 
 
-def scan_events(image_path):
-    """{"SentryClips/<name>", ...} currently on the cam disk. Raises on any
-    read/parse problem so the caller can skip the round."""
+def scan_disk(image_path):
+    """(events, encrypted) currently on the cam disk. Raises on any
+    read/parse problem so the caller can skip the round.
+
+    events:    {"SentryClips/<YYYY-MM-DD_HH-MM-SS>", ...}
+    encrypted: every entry (two levels deep) under any TeslaCam folder whose
+               name contains "encrypt" -- e.g. TeslaCam/EncryptedClips, where
+               firmware 2026.20+ stores clips when Dashcam Clip Encryption is
+               on. Names are not assumed to follow any format."""
     img = Image(image_path)
     try:
         fs = open_camfs(img)
@@ -437,9 +443,27 @@ def scan_events(image_path):
             for e in entries:
                 if e.is_dir and EVENT_NAME_RE.match(e.name):
                     found.add(kind + "/" + e.name)
-        return found
+        encrypted = set()
+        try:
+            top = fs.list_path("TeslaCam")
+        except FileNotFoundError:
+            top = []
+        for d in top:
+            if not (d.is_dir and "encrypt" in d.name.lower()):
+                continue
+            for e in fs.list_path("TeslaCam/" + d.name):
+                key = "%s/%s" % (d.name, e.name)
+                encrypted.add(key)
+                if e.is_dir:
+                    for c in fs.list_dir(e):
+                        encrypted.add("%s/%s" % (key, c.name))
+        return found, encrypted
     finally:
         img.close()
+
+
+def scan_events(image_path):
+    return scan_disk(image_path)[0]
 
 
 def event_time(key):
@@ -494,6 +518,7 @@ SETTINGS_SPEC = {
     "enabled":         ("bool", None, None),
     "notify_sentry":   ("bool", None, None),
     "notify_saved":    ("bool", None, None),
+    "encrypt_notify":  ("bool", None, None),
     "poll":            ("num", 2, 300),
     "quiet":           ("num", 0, 300),
     "max_wait":        ("num", 5, 600),
@@ -520,6 +545,7 @@ def default_settings():
         "enabled": True,
         "notify_sentry": True,
         "notify_saved": True,
+        "encrypt_notify": True,
         "poll": float(env("CLIP_NOTIFIER_POLL", 10)),
         "quiet": float(env("CLIP_NOTIFIER_QUIET", 15)),
         "max_wait": float(env("CLIP_NOTIFIER_MAX_WAIT", 40)),
@@ -824,6 +850,7 @@ class Shared:
             "last_error": None,
             "failures": 0,
             "events_on_disk": 0,
+            "encrypted_on_disk": 0,
             "latest_event": None,
             "pending": [],
             "working": None,
@@ -1282,6 +1309,45 @@ def _net_loop(shared):
 
 
 # --------------------------------------------------------------------------
+# Encrypted dashcam clips (firmware 2026.20+ "Dashcam Clip Encryption")
+# --------------------------------------------------------------------------
+
+ENC_REMIND = 6 * 3600   # at most one reminder per 6 h while new ones keep coming
+
+ENCRYPTED_ALERT = (
+    "🔒 암호화된 블랙박스 영상 감지 (TeslaCam/%s, 새 항목 %d개)\n"
+    "암호화된 영상은 알림 첨부, SentryUSB 백업, 웹 재생이 되지 않습니다.\n"
+    "차량에서 끄기: 컨트롤 > 안전 > 블랙박스 녹화 암호화 → 끄기\n"
+    "(끈 뒤 녹화되는 영상부터 일반 MP4로 저장됩니다)\n"
+    "이미 암호화된 영상: 차량 블랙박스 뷰어에서 자물쇠 아이콘으로 해제하거나, "
+    "PC에서 dashcam.tesla.com에서 복호화"
+)
+
+
+def handle_encrypted(shared, state, current_enc, now, s, forget_after):
+    """Alert when new entries appear under TeslaCam/*Encrypt*. Returns True
+    when `state` changed. Entries present at the very first scan count as
+    new, so an install on a car that already encrypts is told at once."""
+    enc_seen = state.setdefault("enc_seen", {})
+    new = sorted(k for k in current_enc if k not in enc_seen)
+    dirty = False
+    for k in current_enc:
+        enc_seen[k] = now
+    if new:
+        dirty = True
+        log("encrypted clips: %d new (%s)" % (len(new), ", ".join(new[:3])))
+        last = state.get("enc_alert", 0)
+        if s["encrypt_notify"] and now - last >= ENC_REMIND:
+            folder = new[0].split("/", 1)[0]
+            shared.jobs.put(("text", title_prefix(s) + ENCRYPTED_ALERT % (folder, len(new))))
+            state["enc_alert"] = now
+    for k in [k for k, t in enc_seen.items() if now - t > forget_after]:
+        del enc_seen[k]
+        dirty = True
+    return dirty
+
+
+# --------------------------------------------------------------------------
 # Service loop
 # --------------------------------------------------------------------------
 
@@ -1306,13 +1372,14 @@ def run(args):
         try:
             if not os.path.exists(args.image):
                 raise FileNotFoundError("cam disk image not found: %s" % args.image)
-            current = scan_events(args.image)
+            current, current_enc = scan_disk(args.image)
             if failures:
                 log("scan recovered after %d failure(s)" % failures)
             failures = 0
             with shared.lock:
                 shared.status.update(last_scan=now, last_scan_ok=True, failures=0,
                                      events_on_disk=len(current),
+                                     encrypted_on_disk=len(current_enc),
                                      latest_event=max(current, key=lambda k: k.split("/", 1)[1])
                                      if current else None)
         except Exception as exc:  # noqa: BLE001 - car may be mid-write
@@ -1372,6 +1439,11 @@ def run(args):
             if dirty:
                 save_state(args.state, state)
 
+        # Runs on the first scan too: a car that already encrypts should be
+        # reported right after install, not silently recorded.
+        if handle_encrypted(shared, state, current_enc, now, s, args.forget_after):
+            save_state(args.state, state)
+
         with shared.lock:
             shared.status["pending"] = sorted(pending)
         # Re-check sooner while a batch is waiting for its quiet period.
@@ -1419,6 +1491,7 @@ dl{display:grid;grid-template-columns:auto 1fr;gap:4px 16px;margin:0}dt{color:va
 <div class="row"><label for="enabled">알림 켜기</label><input type="checkbox" id="enabled"></div>
 <div class="row"><label for="notify_sentry">SentryClips<span class="hint">감시 모드 이벤트</span></label><input type="checkbox" id="notify_sentry"></div>
 <div class="row"><label for="notify_saved">SavedClips<span class="hint">수동 저장, 경적 저장 등</span></label><input type="checkbox" id="notify_saved"></div>
+<div class="row"><label for="encrypt_notify">암호화 영상 경고<span class="hint">TeslaCam/EncryptedClips에 암호화된 영상이 생기면 차량에서 암호화를 끄라고 알림 (최대 6시간에 1번)</span></label><input type="checkbox" id="encrypt_notify"></div>
 <div class="row"><label for="poll">확인 주기 (초)<span class="hint">디스크를 읽는 간격, 2–300</span></label><input type="number" id="poll" min="2" max="300" step="1"></div>
 <div class="row"><label for="quiet">묶음 대기 (초)<span class="hint">이어지는 이벤트를 모으는 시간, 0–300</span></label><input type="number" id="quiet" min="0" max="300" step="1"></div>
 <div class="row"><label for="max_wait">최대 대기 (초)<span class="hint">첫 감지 후 이 시간이 지나면 파일 처리 시작, 5–600</span></label><input type="number" id="max_wait" min="5" max="600" step="1"></div>
@@ -1456,7 +1529,7 @@ dl{display:grid;grid-template-columns:auto 1fr;gap:4px 16px;margin:0}dt{color:va
 </main><script>
 const $=id=>document.getElementById(id);
 const LABEL={front:"전면",back:"후면",left_repeater:"좌측",right_repeater:"우측",left_pillar:"좌측 필러",right_pillar:"우측 필러"};
-const bools=["enabled","notify_sentry","notify_saved","iris_verify_tls","progress","power_check","net_notify"],nums=["poll","quiet","max_wait","video_seconds","max_upload_mb","file_wait","power_interval","power_cooldown","net_interval"],texts=["title","iris_url"],sels=["attach","size"];
+const bools=["enabled","notify_sentry","notify_saved","encrypt_notify","iris_verify_tls","progress","power_check","net_notify"],nums=["poll","quiet","max_wait","video_seconds","max_upload_mb","file_wait","power_interval","power_cooldown","net_interval"],texts=["title","iris_url"],sels=["attach","size"];
 let loaded=false;
 const fmt=t=>t?new Date(t*1000).toLocaleString():"–";
 function say(text,ok){const m=$("msg");m.textContent=text;m.className=ok?"ok":"bad"}
@@ -1493,6 +1566,7 @@ async function refresh(){
   $("st").innerHTML=
     `<dt>마지막 확인</dt><dd>${fmt(s.last_scan)} ${s.last_scan_ok===false?'<span class="bad">실패</span>':s.last_scan_ok?'<span class="ok">정상</span>':""}</dd>`+
     `<dt>디스크의 이벤트</dt><dd>${s.events_on_disk}개${s.latest_event?" · 최근 "+esc(s.latest_event):""}</dd>`+
+    (s.encrypted_on_disk?`<dt>암호화 영상</dt><dd class="bad">${s.encrypted_on_disk}개 · 차량에서 블랙박스 녹화 암호화를 끄세요</dd>`:"")+
     `<dt>처리 중</dt><dd>${s.working?esc(s.working):"없음"}</dd>`+
     `<dt>발송 대기</dt><dd>${s.pending.length?esc(s.pending.join(", ")):"없음"}</dd>`+
     `<dt>ffmpeg</dt><dd>${s.ffmpeg?'<span class="ok">설치됨</span>':'<span class="bad">없음 (첨부 불가)</span>'}</dd>`+
