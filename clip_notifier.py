@@ -37,6 +37,7 @@ import os
 import queue
 import re
 import shutil
+import socket
 import ssl
 import struct
 import subprocess
@@ -508,6 +509,8 @@ SETTINGS_SPEC = {
     "power_check":     ("bool", None, None),
     "power_interval":  ("num", 2, 600),
     "power_cooldown":  ("num", 1, 120),
+    "net_notify":      ("bool", None, None),
+    "net_interval":    ("num", 10, 600),
 }
 
 
@@ -532,6 +535,8 @@ def default_settings():
         "power_check": True,
         "power_interval": 5.0,     # seconds between checks
         "power_cooldown": 10.0,    # minutes without undervoltage before "recovered"
+        "net_notify": True,
+        "net_interval": 30.0,      # seconds between connectivity checks
     }
 
 
@@ -824,6 +829,7 @@ class Shared:
             "working": None,
             "ffmpeg": shutil.which("ffmpeg") is not None,
             "power": None,
+            "net": None,
         }
         self.history = []   # newest first: {"time", "message", "ok", "detail"}
 
@@ -1152,6 +1158,130 @@ def _power_loop(shared):
 
 
 # --------------------------------------------------------------------------
+# Internet connectivity monitor
+# --------------------------------------------------------------------------
+
+INTERNET_PROBES = (("1.1.1.1", 443), ("8.8.8.8", 53))
+
+
+def tcp_ok(host, port, timeout=5.0):
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def webhook_endpoint(url):
+    m = re.match(r"^(https?)://([^/:?#]+)(?::(\d+))?", url or "")
+    if not m:
+        return None
+    return m.group(2), int(m.group(3) or (443 if m.group(1) == "https" else 80))
+
+
+def route_info(host):
+    """(device, label) the kernel would use to reach `host`."""
+    try:
+        addr = socket.gethostbyname(host)
+        out = subprocess.run(["ip", "route", "get", addr], stdout=subprocess.PIPE,
+                             stderr=subprocess.DEVNULL, timeout=5).stdout.decode()
+        dev = re.search(r"\bdev (\S+)", out).group(1)
+    except (OSError, AttributeError, subprocess.TimeoutExpired):
+        return None, "알 수 없음"
+    if dev.startswith("wl"):
+        return dev, "Wi-Fi (%s)" % dev
+    try:
+        if "/usb" in os.path.realpath("/sys/class/net/%s/device" % dev):
+            return dev, "USB 모뎀/LTE (%s)" % dev
+    except OSError:
+        pass
+    if dev.startswith(("wwan", "ppp")):
+        return dev, "모바일 (%s)" % dev
+    return dev, "유선 (%s)" % dev
+
+
+def human_duration(sec):
+    sec = int(sec)
+    if sec < 60:
+        return "%d초" % sec
+    if sec < 3600:
+        return "%d분 %d초" % (sec // 60, sec % 60)
+    return "%d시간 %d분" % (sec // 3600, sec % 3600 // 60)
+
+
+def net_monitor(shared):
+    while True:
+        try:
+            _net_loop(shared)
+        except Exception as exc:  # noqa: BLE001 - keep monitoring
+            log("net monitor error: %r" % exc)
+            time.sleep(30)
+
+
+def _net_loop(shared):
+    """Notify when the webhook becomes reachable: at first connection after
+    start, and after every outage (two failed checks in a row). The message
+    can only go out once we are online, so it reports the outage after the
+    fact."""
+    online = None          # None = not known yet
+    fails = 0
+    offline_since = None
+    started = time.time()
+    while True:
+        s = shared.get_settings()
+        if not s["net_notify"]:
+            with shared.lock:
+                shared.status["net"] = {"enabled": False}
+            online, fails, offline_since = None, 0, None
+            time.sleep(5)
+            continue
+        now = time.time()
+        internet = any(tcp_ok(h, p) for h, p in INTERNET_PROBES)
+        endpoint = webhook_endpoint(s["iris_url"])
+        hook = tcp_ok(*endpoint) if endpoint else False
+        dev, route = route_info(endpoint[0] if endpoint else INTERNET_PROBES[0][0])
+
+        if hook:
+            if online is not True:
+                if online is None:
+                    text = "🌐 인터넷 연결됨 (clip-notifier 시작)\n경로: %s" % route
+                    if offline_since is not None:
+                        text += "\n시작 후 %s 동안 연결 없었음" % human_duration(now - offline_since)
+                else:
+                    down = now - offline_since
+                    with shared.lock:
+                        failed = sum(1 for h in shared.history
+                                     if not h["ok"] and h["time"] >= offline_since)
+                    text = ("🌐 인터넷 다시 연결됨\n경로: %s\n끊긴 시간: %s (%s부터)"
+                            % (route, human_duration(down),
+                               time.strftime("%H:%M:%S", time.localtime(offline_since))))
+                    if failed:
+                        text += "\n그동안 전송 실패 %d건" % failed
+                log("connectivity: webhook reachable via %s" % route)
+                send_text(shared, s, title_prefix(s) + text)
+            online, fails, offline_since = True, 0, None
+        else:
+            fails += 1
+            if online is True and fails >= 2:
+                online = False
+                offline_since = now - s["net_interval"]  # first failed check
+                log("connectivity: webhook unreachable (internet=%s, via %s)" % (internet, route))
+            elif online is None and offline_since is None:
+                offline_since = started
+        with shared.lock:
+            shared.status["net"] = {
+                "enabled": True,
+                "online": hook,
+                "internet": internet,
+                "webhook_set": endpoint is not None,
+                "route": route,
+                "offline_since": offline_since if not hook else None,
+                "checked": now,
+            }
+        time.sleep(s["net_interval"])
+
+
+# --------------------------------------------------------------------------
 # Service loop
 # --------------------------------------------------------------------------
 
@@ -1160,6 +1290,7 @@ def run(args):
     start_web(shared, args.web_bind, args.web_port)
     threading.Thread(target=worker, args=(shared,), name="worker", daemon=True).start()
     threading.Thread(target=power_monitor, args=(shared,), name="power", daemon=True).start()
+    threading.Thread(target=net_monitor, args=(shared,), name="net", daemon=True).start()
     s = shared.get_settings()
     log("clip-notifier starting: image=%s poll=%ss quiet=%ss max_wait=%ss web=%s:%d"
         % (args.image, s["poll"], s["quiet"], s["max_wait"], args.web_bind, args.web_port))
@@ -1306,6 +1437,10 @@ dl{display:grid;grid-template-columns:auto 1fr;gap:4px 16px;margin:0}dt{color:va
 <div class="row"><label for="max_upload_mb">최대 전송 크기 (MB)<span class="hint">넘으면 한 단계씩 더 줄여 봄, 1–100</span></label><input type="number" id="max_upload_mb" min="1" max="100" step="1"></div>
 <div class="row"><label for="file_wait">파일 저장 대기 (초)<span class="hint">차가 클립 쓰기를 마칠 때까지 기다리는 최대 시간, 0–300</span></label><input type="number" id="file_wait" min="0" max="300" step="1"></div>
 </section>
+<section class="card"><h2>인터넷 연결</h2>
+<div class="row"><label for="net_notify">연결 알림<span class="hint">시작 후 처음 연결될 때와 끊겼다 다시 연결될 때 알림 (경로, 끊긴 시간 포함)</span></label><input type="checkbox" id="net_notify"></div>
+<div class="row"><label for="net_interval">확인 주기 (초)<span class="hint">10–600, 2회 연속 실패하면 끊김으로 판단</span></label><input type="number" id="net_interval" min="10" max="600" step="1"></div>
+</section>
 <section class="card"><h2>전원 감시</h2>
 <div class="row"><label for="power_check">전원 부족 알림<span class="hint">전압이 떨어지면 바로 알리고, 안정되면 횟수를 요약</span></label><input type="checkbox" id="power_check"></div>
 <div class="row"><label for="power_interval">확인 주기 (초)<span class="hint">2–600</span></label><input type="number" id="power_interval" min="2" max="600" step="1"></div>
@@ -1321,11 +1456,21 @@ dl{display:grid;grid-template-columns:auto 1fr;gap:4px 16px;margin:0}dt{color:va
 </main><script>
 const $=id=>document.getElementById(id);
 const LABEL={front:"전면",back:"후면",left_repeater:"좌측",right_repeater:"우측",left_pillar:"좌측 필러",right_pillar:"우측 필러"};
-const bools=["enabled","notify_sentry","notify_saved","iris_verify_tls","progress","power_check"],nums=["poll","quiet","max_wait","video_seconds","max_upload_mb","file_wait","power_interval","power_cooldown"],texts=["title","iris_url"],sels=["attach","size"];
+const bools=["enabled","notify_sentry","notify_saved","iris_verify_tls","progress","power_check","net_notify"],nums=["poll","quiet","max_wait","video_seconds","max_upload_mb","file_wait","power_interval","power_cooldown","net_interval"],texts=["title","iris_url"],sels=["attach","size"];
 let loaded=false;
 const fmt=t=>t?new Date(t*1000).toLocaleString():"–";
 function say(text,ok){const m=$("msg");m.textContent=text;m.className=ok?"ok":"bad"}
 function esc(s){return String(s).replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]))}
+function netRow(n){
+  if(!n)return `<dt>인터넷</dt><dd>확인 중…</dd>`;
+  if(!n.enabled)return `<dt>인터넷</dt><dd>감시 꺼짐</dd>`;
+  let st;
+  if(n.online)st='<span class="ok">연결됨</span>';
+  else if(!n.webhook_set)st=n.internet?'<span class="ok">인터넷 연결됨</span> · 웹훅 주소 없음':'<span class="bad">끊김</span>';
+  else if(n.internet)st='<span class="bad">웹훅 서버 접속 불가</span> (인터넷은 연결됨, 서버 방화벽 확인)';
+  else st='<span class="bad">끊김</span>';
+  return `<dt>인터넷</dt><dd>${st} · ${esc(n.route)}${n.offline_since?" · "+fmt(n.offline_since)+"부터":""}</dd>`;
+}
 function powerRow(p){
   if(!p)return `<dt>전원</dt><dd>확인 중…</dd>`;
   if(!p.enabled)return `<dt>전원</dt><dd>감시 꺼짐</dd>`;
@@ -1351,6 +1496,7 @@ async function refresh(){
     `<dt>처리 중</dt><dd>${s.working?esc(s.working):"없음"}</dd>`+
     `<dt>발송 대기</dt><dd>${s.pending.length?esc(s.pending.join(", ")):"없음"}</dd>`+
     `<dt>ffmpeg</dt><dd>${s.ffmpeg?'<span class="ok">설치됨</span>':'<span class="bad">없음 (첨부 불가)</span>'}</dd>`+
+    netRow(s.net)+
     powerRow(s.power)+
     (s.failures?`<dt>연속 실패</dt><dd class="bad">${s.failures}회: ${esc(s.last_error||"")}</dd>`:"")+
     `<dt>서비스 시작</dt><dd>${fmt(s.started)}</dd>`;
