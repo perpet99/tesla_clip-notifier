@@ -54,6 +54,18 @@ CONF_PATHS = ("/root/sentryusb.conf", "/boot/firmware/sentryusb.conf", "/boot/se
 EVENT_DIRS = ("SentryClips", "SavedClips")
 EVENT_NAME_RE = re.compile(r"^\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}$")
 
+def _installed_version():
+    """Commit written by install.sh next to this file ("unknown" otherwise)."""
+    try:
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "VERSION")
+        with open(path, encoding="utf-8") as f:
+            return f.read().strip() or "unknown"
+    except OSError:
+        return "unknown"
+
+
+VERSION = _installed_version()
+
 MAX_DIR_BYTES = 8 * 1024 * 1024     # guards against corrupt / looping chains
 MAX_FILE_BYTES = 64 * 1024
 
@@ -845,6 +857,7 @@ class Shared:
             log("ignoring bad %s: %s" % (self.settings_path, exc))
         self.status = {
             "started": time.time(),
+            "version": VERSION,
             "last_scan": None,
             "last_scan_ok": None,
             "last_error": None,
@@ -1284,6 +1297,7 @@ def _net_loop(shared):
                                time.strftime("%H:%M:%S", time.localtime(offline_since))))
                     if failed:
                         text += "\n그동안 전송 실패 %d건" % failed
+                text += "\n버전: %s" % VERSION
                 log("connectivity: webhook reachable via %s" % route)
                 send_text(shared, s, title_prefix(s) + text)
             online, fails, offline_since = True, 0, None
@@ -1358,8 +1372,8 @@ def run(args):
     threading.Thread(target=power_monitor, args=(shared,), name="power", daemon=True).start()
     threading.Thread(target=net_monitor, args=(shared,), name="net", daemon=True).start()
     s = shared.get_settings()
-    log("clip-notifier starting: image=%s poll=%ss quiet=%ss max_wait=%ss web=%s:%d"
-        % (args.image, s["poll"], s["quiet"], s["max_wait"], args.web_bind, args.web_port))
+    log("clip-notifier %s starting: image=%s poll=%ss quiet=%ss max_wait=%ss web=%s:%d"
+        % (VERSION, args.image, s["poll"], s["quiet"], s["max_wait"], args.web_bind, args.web_port))
 
     state = load_state(args.state)
     pending = {}            # key -> first-seen time
@@ -1573,7 +1587,8 @@ async function refresh(){
     netRow(s.net)+
     powerRow(s.power)+
     (s.failures?`<dt>연속 실패</dt><dd class="bad">${s.failures}회: ${esc(s.last_error||"")}</dd>`:"")+
-    `<dt>서비스 시작</dt><dd>${fmt(s.started)}</dd>`;
+    `<dt>서비스 시작</dt><dd>${fmt(s.started)}</dd>`+
+    `<dt>버전</dt><dd>${esc(s.version||"unknown")}</dd>`;
   $("hist").innerHTML=d.history.length?d.history.map(h=>`<div class="hist"><time>${fmt(h.time)} ${h.ok?'<span class="ok">전송됨</span>':'<span class="bad">실패</span>'}${h.detail?" · "+esc(h.detail):""}</time>${esc(h.message)}</div>`).join(""):'<div class="hint">서비스가 시작된 뒤 보낸 메시지가 없습니다.</div>';
 }
 function collect(){

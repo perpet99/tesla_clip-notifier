@@ -10,9 +10,17 @@
 # clip_notifier.py / clip-notifier.service are not beside it, it downloads
 # them from GitHub, so this also works:
 #   curl -fsSL https://raw.githubusercontent.com/perpet99/tesla_clip-notifier/main/install.sh | sudo bash
+#
+# Downloads are pinned to the latest commit of main (looked up through the
+# GitHub API), which also sidesteps raw.githubusercontent.com caching an
+# old "main". The commit goes into /opt/clip-notifier/VERSION, and the
+# service reports it in its notifications. CLIP_NOTIFIER_RAW_BASE
+# overrides the download location (e.g. a specific commit).
 set -euo pipefail
 
-RAW_BASE="${CLIP_NOTIFIER_RAW_BASE:-https://raw.githubusercontent.com/perpet99/tesla_clip-notifier/main}"
+REPO="${CLIP_NOTIFIER_REPO:-perpet99/tesla_clip-notifier}"
+RAW_BASE="${CLIP_NOTIFIER_RAW_BASE:-}"
+version=""
 
 if [ "$(id -u)" != 0 ]; then
   echo "run as root: sudo $0 $*" >&2
@@ -33,12 +41,34 @@ trap cleanup EXIT
 
 if [ "${1:-}" != uninstall ] && { [ ! -f "$src/clip_notifier.py" ] || [ ! -f "$src/clip-notifier.service" ]; }; then
   download_dir="$(mktemp -d)"
-  echo "downloading clip-notifier from $RAW_BASE"
+  if [ -z "$RAW_BASE" ]; then
+    sha="$(curl -fsSL --max-time 15 "https://api.github.com/repos/$REPO/commits/main" 2>/dev/null \
+           | grep -m1 -o '"sha": *"[0-9a-f]\{40\}"' | grep -o '[0-9a-f]\{40\}' || true)"
+    if [ -n "$sha" ]; then
+      RAW_BASE="https://raw.githubusercontent.com/$REPO/$sha"
+      version="${sha:0:7}"
+    else
+      echo "note: could not look up the latest commit; using main (may be a cached older copy)"
+      RAW_BASE="https://raw.githubusercontent.com/$REPO/main"
+      version="main"
+    fi
+  else
+    version="$(basename "$RAW_BASE")"
+    if [[ "$version" =~ ^[0-9a-f]{7,40}$ ]]; then version="${version:0:7}"; fi
+  fi
+  echo "downloading clip-notifier $version from $RAW_BASE"
   for f in clip_notifier.py clip-notifier.service; do
     curl -fsSL --retry 3 "$RAW_BASE/$f" -o "$download_dir/$f"
   done
   python3 -m py_compile "$download_dir/clip_notifier.py"  # refuse a truncated download
   src="$download_dir"
+elif [ "${1:-}" != uninstall ]; then
+  # Installing from a checkout next to this script.
+  version="$(git -C "$src" rev-parse --short=7 HEAD 2>/dev/null || true)"
+  if [ -n "$version" ] && [ -n "$(git -C "$src" status --porcelain 2>/dev/null)" ]; then
+    version="$version-modified"
+  fi
+  version="${version:-local}"
 fi
 
 # The SentryUSB root filesystem is normally read-only.
@@ -85,6 +115,7 @@ fi
 
 install -d /opt/clip-notifier
 install -m 0755 "$src/clip_notifier.py" /opt/clip-notifier/clip_notifier.py
+printf '%s\n' "$version" > /opt/clip-notifier/VERSION
 rm -rf /opt/clip-notifier/__pycache__
 install -m 0644 "$src/clip-notifier.service" /etc/systemd/system/clip-notifier.service
 mkdir -p /mutable/clip-notifier
@@ -105,7 +136,7 @@ for _ in $(seq 1 20); do
 done
 
 echo
-echo "==> clip-notifier installed"
+echo "==> clip-notifier $version installed"
 if [ "$up" = 1 ]; then
   echo "    Settings page:"
   echo "      http://$(hostname).local:$port/"
