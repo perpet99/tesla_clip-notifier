@@ -1,6 +1,6 @@
 # clip-notifier
 
-차가 `TeslaCam/SentryClips` 또는 `TeslaCam/SavedClips`에 새 이벤트 폴더를 만들면 Iris 웹훅으로 카카오톡에 알립니다. 감지한 이벤트의 사진이나 영상도 함께 보냅니다. SentryUSB 기존 코드는 건드리지 않는 독립 서비스입니다.
+차가 `TeslaCam/SentryClips` 또는 `TeslaCam/SavedClips`에 새 이벤트 폴더를 만들면 Iris 웹훅으로 카카오톡에 알립니다. 감지한 이벤트의 사진이나 영상도 함께 보냅니다. [Sentry-USB-Rusty](https://github.com/Sentry-Six/Sentry-USB-Rusty)가 설치된 Raspberry Pi에서 동작하며, SentryUSB 기존 코드는 건드리지 않는 독립 서비스입니다.
 
 ## 동작 방식
 
@@ -48,7 +48,7 @@ Discord 웹훅 형식을 씁니다.
 
 ## 설치 (Sentry-USB-Rusty 설치 후)
 
-Sentry-USB-Rusty 설치가 끝나 Pi가 정상 동작하는 상태에서 진행합니다.
+[Sentry-USB-Rusty](https://github.com/Sentry-Six/Sentry-USB-Rusty) 설치가 끝나 Pi가 정상 동작하는 상태에서 진행합니다. 아직 설치하지 않았다면 그 저장소의 안내를 먼저 따라 하세요.
 
 **준비 조건**
 - Pi가 인터넷에 연결돼 있어야 합니다.
