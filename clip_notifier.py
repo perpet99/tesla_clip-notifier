@@ -613,7 +613,7 @@ def default_settings():
         # What to attach per event type: "grid" (4-camera 2x2), "front"
         # (front camera only), "both".
         "layout_sentry": "grid",
-        "layout_saved": "grid",
+        "layout_saved": "front",
         "power_check": True,
         "power_interval": 5.0,     # seconds between checks
         "power_cooldown": 10.0,    # minutes without undervoltage before "recovered"
