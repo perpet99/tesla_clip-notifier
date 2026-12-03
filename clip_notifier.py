@@ -580,6 +580,8 @@ SETTINGS_SPEC = {
     "max_upload_mb":   ("num", 1, 100),
     "file_wait":       ("num", 0, 300),
     "ffmpeg_cpu":      ("enum", ("max", "3", "2", "1"), None),
+    "layout_sentry":   ("enum", ("grid", "front", "both"), None),
+    "layout_saved":    ("enum", ("grid", "front", "both"), None),
     "power_check":     ("bool", None, None),
     "power_interval":  ("num", 2, 600),
     "power_cooldown":  ("num", 1, 120),
@@ -608,6 +610,10 @@ def default_settings():
         "max_upload_mb": 45.0,
         "file_wait": 90.0,
         "ffmpeg_cpu": "3",         # cores ffmpeg may use: "max", "3", "2", "1"
+        # What to attach per event type: "grid" (4-camera 2x2), "front"
+        # (front camera only), "both".
+        "layout_sentry": "grid",
+        "layout_saved": "grid",
         "power_check": True,
         "power_interval": 5.0,     # seconds between checks
         "power_cooldown": 10.0,    # minutes without undervoltage before "recovered"
@@ -919,14 +925,34 @@ def clock_overlay(epoch):
             ":box=1:boxcolor=black@0.55:boxborderw=6" % (font, epoch))
 
 
-def make_grid_video(sources, starts, t_event, dst, seconds, size, cpu="max"):
+# Front camera on its own: bigger than a grid tile so plates and faces are
+# readable. Only the width is used; the height follows the camera's aspect.
+FRONT_PRESETS = {
+    "original": ((1280, 960), 4000),
+    "medium":   ((960, 720), 1500),
+    "small":    ((640, 480), 700),
+}
+
+
+def make_front_video(sources, starts, t_event, dst, seconds, size, cpu="max"):
+    """The front camera alone, same window and clock as the grid."""
+    (w, h), kbps = FRONT_PRESETS[size]
+    make_grid_video({"front": sources["front"]}, starts, t_event, dst, seconds, size, cpu,
+                    cams=("front",), tile=(w, h), kbps=kbps)
+
+
+def make_grid_video(sources, starts, t_event, dst, seconds, size, cpu="max",
+                    cams=CAMERAS, tile=None, kbps=None):
     """Merge the four cameras into one 2x2 video (CAMERAS order), cut to
     `seconds` around `t_event`. sources: {camera: [path per start]} for the
     consecutive clips beginning at `starts`; several clips per camera are
     joined with the concat demuxer so the window can span a boundary. A
-    missing camera becomes a black tile."""
-    _, _, (tw, th), kbps = SIZE_PRESETS[size]
-    ref = next(sources[c] for c in CAMERAS if c in sources)
+    missing camera becomes a black tile. With a single camera in `cams`
+    the output is just that camera at `tile` size."""
+    _, _, grid_tile, grid_kbps = SIZE_PRESETS[size]
+    tw, th = tile or grid_tile
+    kbps = kbps or grid_kbps
+    ref = next(sources[c] for c in cams if c in sources)
     durations = [clip_duration(p) for p in ref]
     offset = timeline_offset(starts, durations, t_event)
     start, length = clip_window(offset, seconds, sum(durations))
@@ -951,7 +977,7 @@ def make_grid_video(sources, starts, t_event, dst, seconds, size, cpu="max"):
     # Decoding the four 1280x960 inputs is most of the work; under a CPU
     # cap, fewer decoder threads avoid pointless contention.
     dec_threads = [] if cpu == "max" else ["-threads", str(threads)]
-    for cam in CAMERAS:
+    for cam in cams:
         if cam in sources:
             paths = sources[cam]
             if len(segments) == 1:
@@ -970,9 +996,14 @@ def make_grid_video(sources, starts, t_event, dst, seconds, size, cpu="max"):
             # Finite inputs everywhere: an endless source next to a video
             # that yields no frames would never finish.
             args += dec_threads + ["-t", "%.2f" % length] + src_args
-            filters.append("[%d:v]scale=%d:%d:force_original_aspect_ratio=decrease,"
-                           "pad=%d:%d:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=30[v%d]"
-                           % (n, tw, th, tw, th, n))
+            if len(cams) == 1:
+                # Single camera: keep its own aspect (the front camera is
+                # wider than 4:3), so no letterbox bars; just cap the width.
+                filters.append("[%d:v]scale=%d:-2,setsar=1,fps=30[v%d]" % (n, tw, n))
+            else:
+                filters.append("[%d:v]scale=%d:%d:force_original_aspect_ratio=decrease,"
+                               "pad=%d:%d:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=30[v%d]"
+                               % (n, tw, th, tw, th, n))
         else:
             args += ["-f", "lavfi", "-t", "%.2f" % length, "-i",
                      "color=c=black:s=%dx%d:r=30" % (tw, th)]
@@ -982,8 +1013,11 @@ def make_grid_video(sources, starts, t_event, dst, seconds, size, cpu="max"):
     # Tesla clips have no audio and KakaoTalk may reject video without one,
     # so add a silent AAC track.
     args += ["-f", "lavfi", "-t", "%.2f" % length, "-i", "anullsrc=r=44100:cl=mono"]
-    filters.append("%sxstack=inputs=4:layout=0_0|w0_0|0_h0|w0_h0%s,format=yuv420p[v]"
-                   % ("".join(labels), clock_overlay(clock_start)))
+    if len(labels) == 1:
+        filters.append("%snull%s,format=yuv420p[v]" % (labels[0], clock_overlay(clock_start)))
+    else:
+        filters.append("%sxstack=inputs=4:layout=0_0|w0_0|0_h0|w0_h0%s,format=yuv420p[v]"
+                       % ("".join(labels), clock_overlay(clock_start)))
     # Software x264 only: the Pi 4 hardware encoder (h264_v4l2m2m) wedged
     # its kernel driver in testing ("bcm2835-codec: Mutex fail") and every
     # later encode hung until reboot. ultrafast keeps a Pi 4 usable.
@@ -1160,12 +1194,24 @@ def process_event(shared, s, prefix, key):
             return
 
         # 2. copy clips out of the image
-        cam_text = ", ".join(CAMERA_LABELS.get(c, c) for c in CAMERAS if c in names)
-        missing = [CAMERA_LABELS[c] for c in CAMERAS if c not in names]
-        if missing:
-            cam_text += " (없음: %s)" % ", ".join(missing)
+        # Per-event-type layout: grid (4분할) | front (전면만) | both.
+        layout = s["layout_sentry"] if key.startswith("SentryClips/") else s["layout_saved"]
+        if layout in ("front", "both") and "front" not in names:
+            layout = "grid"   # no front clip: fall back to what exists
+        want_grid = layout in ("grid", "both")
+        want_front = layout in ("front", "both")
+        if want_grid:
+            cam_text = ", ".join(CAMERA_LABELS.get(c, c) for c in CAMERAS if c in names)
+            missing = [CAMERA_LABELS[c] for c in CAMERAS if c not in names]
+            if missing:
+                cam_text += " (없음: %s)" % ", ".join(missing)
+        else:
+            cam_text = CAMERA_LABELS["front"]
         if s["attach"] == "video":
-            kind_label = "4분할 영상"
+            kind_label = {"grid": "4분할 영상", "front": "영상",
+                          "both": "4분할 영상 + 전면 영상"}[layout]
+        elif layout == "front":
+            kind_label = "사진"
         if progress:
             send_text(shared, s, prefix + "🎞️ %s: %s %s 준비 중 (%s)"
                       % (label, cam_text, kind_label,
@@ -1183,7 +1229,9 @@ def process_event(shared, s, prefix, key):
             fs = open_camfs(img)
             reason = event_reason(fs, key, found["data"])
             sources = {}      # camera -> [local path per start]
-            for cam in names:
+            # Front-only needs just the front clip: a quarter of the copying
+            # and decoding.
+            for cam in (names if want_grid else ["front"]):
                 if not all(cam in clips[st] for st in starts):
                     continue
                 paths = []
@@ -1218,10 +1266,16 @@ def process_event(shared, s, prefix, key):
                     make_photo(sources[cam][0], out, offset, level, s["ffmpeg_cpu"])
                     files.append((os.path.basename(out), "image/jpeg", out))
             else:
-                out = os.path.join(work, "%s-4cam.mp4" % stamp)
-                make_grid_video(sources, starts, t_event, out, s["video_seconds"], level,
-                                s["ffmpeg_cpu"])
-                files.append((os.path.basename(out), "video/mp4", out))
+                if want_grid:
+                    out = os.path.join(work, "%s-4cam.mp4" % stamp)
+                    make_grid_video(sources, starts, t_event, out, s["video_seconds"], level,
+                                    s["ffmpeg_cpu"])
+                    files.append((os.path.basename(out), "video/mp4", out))
+                if want_front and "front" in sources:
+                    out = os.path.join(work, "%s-front.mp4" % stamp)
+                    make_front_video(sources, starts, t_event, out, s["video_seconds"], level,
+                                     s["ffmpeg_cpu"])
+                    files.append((os.path.basename(out), "video/mp4", out))
             total = sum(os.path.getsize(f[2]) for f in files)
             if total <= limit:
                 break
@@ -1245,7 +1299,7 @@ def process_event(shared, s, prefix, key):
         shared.set_working("%s: 업로드" % label)
         caption = "✅ %s%s\n%s %s" % (label, " (%s)" % reason if reason else "",
                                       cam_text, kind_label)
-        if s["attach"] == "video":
+        if s["attach"] == "video" and want_grid:
             caption += "\n" + GRID_CAPTION
         caption += "\n기준 시각: %s (%s)%s" % (
             time.strftime("%H:%M:%S", time.localtime(t_event)), ts_src,
@@ -1846,6 +1900,9 @@ dl{display:grid;grid-template-columns:auto 1fr;gap:4px 16px;margin:0}dt{color:va
 <div class="row"><label>카메라<span class="hint">사진은 4장, 영상은 4분할 1개 (↖전면 ↗후면 ↙좌측 ↘우측)</span></label><span>전면 · 후면 · 좌측 · 우측</span></div>
 <div class="row"><label for="size">파일 크기<span class="hint">사진: 원본 / 960px / 640px · 4분할 영상: 2560×1920 / 1280×960 / 640×480</span></label><select id="size"><option value="original">원본</option><option value="medium">보통</option><option value="small">작게</option></select></div>
 <div class="row"><label for="ffmpeg_cpu">영상 변환 CPU 제한<span class="hint">4코어 중 ffmpeg가 쓸 최대치. 낮추면 변환은 느려지지만 전력 소모와 전원 부족 위험이 줄어듭니다 (Pi 4, 보통·20초 실측: 제한 없음 약 40초, 2코어 약 100초)</span></label><select id="ffmpeg_cpu"><option value="max">제한 없음</option><option value="3">3코어 (75%)</option><option value="2">2코어 (50%)</option><option value="1">1코어 (25%)</option></select></div>
+<div class="row"><label for="layout_sentry">SentryClips 영상 구성<span class="hint">감시 모드 이벤트에 보낼 카메라</span></label><select id="layout_sentry"><option value="grid">4분할</option><option value="front">전면만</option><option value="both">4분할 + 전면</option></select></div>
+<div class="row"><label for="layout_saved">SavedClips 영상 구성<span class="hint">수동 저장·경적 저장 이벤트에 보낼 카메라</span></label><select id="layout_saved"><option value="grid">4분할</option><option value="front">전면만</option><option value="both">4분할 + 전면</option></select></div>
+<div class="row"><label>영상 구성 안내<span class="hint">전면만: 전면 카메라를 크게(가로 원본 1280 / 보통 960 / 작게 640, 원래 화면 비율 유지), 변환이 가장 빠름 · 4분할 + 전면: 두 영상을 함께 보냄 · 사진일 때 전면만이면 전면 사진 1장</span></label></div>
 <div class="row"><label for="video_seconds">영상 길이 (초)<span class="hint">이벤트 시점 앞뒤로 자를 길이, 5–60</span></label><input type="number" id="video_seconds" min="5" max="60" step="1"></div>
 <div class="row"><label for="max_upload_mb">최대 전송 크기 (MB)<span class="hint">넘으면 한 단계씩 더 줄여 봄, 1–100</span></label><input type="number" id="max_upload_mb" min="1" max="100" step="1"></div>
 <div class="row"><label for="file_wait">파일 저장 대기 (초)<span class="hint">차가 클립 쓰기를 마칠 때까지 기다리는 최대 시간, 0–300</span></label><input type="number" id="file_wait" min="0" max="300" step="1"></div>
@@ -1876,7 +1933,7 @@ dl{display:grid;grid-template-columns:auto 1fr;gap:4px 16px;margin:0}dt{color:va
 </main><script>
 const $=id=>document.getElementById(id);
 const LABEL={front:"전면",back:"후면",left_repeater:"좌측",right_repeater:"우측",left_pillar:"좌측 필러",right_pillar:"우측 필러"};
-const bools=["enabled","notify_sentry","notify_saved","encrypt_notify","iris_verify_tls","progress","power_check","net_notify"],nums=["poll","quiet","max_wait","video_seconds","max_upload_mb","file_wait","power_interval","power_cooldown","net_interval"],texts=["title","iris_url"],sels=["attach","size","ffmpeg_cpu"];
+const bools=["enabled","notify_sentry","notify_saved","encrypt_notify","iris_verify_tls","progress","power_check","net_notify"],nums=["poll","quiet","max_wait","video_seconds","max_upload_mb","file_wait","power_interval","power_cooldown","net_interval"],texts=["title","iris_url"],sels=["attach","size","ffmpeg_cpu","layout_sentry","layout_saved"];
 let loaded=false;
 const fmt=t=>t?new Date(t*1000).toLocaleString():"–";
 function say(text,ok){const m=$("msg");m.textContent=text;m.className=ok?"ok":"bad"}
