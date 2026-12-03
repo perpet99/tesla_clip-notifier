@@ -677,7 +677,62 @@ def _ssl_context(verify):
     return ctx
 
 
-def _post(url, verify, body, ctype, timeout):
+# --- Monthly upload accounting -------------------------------------------
+
+USAGE_FILE = os.path.join(os.path.dirname(DEFAULT_STATE), "usage.json")
+REQUEST_OVERHEAD = 400      # request line + headers, roughly, per POST
+_usage_lock = threading.Lock()
+
+
+def _usage_read():
+    try:
+        with open(USAGE_FILE, encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, dict):
+            return data
+    except (OSError, ValueError):
+        pass
+    return {}
+
+
+def _usage_rolled(data, month):
+    """`data` moved to `month`, keeping the finished month as "prev"."""
+    if data.get("month") == month:
+        return data
+    prev = {k: data[k] for k in ("month", "bytes", "requests", "files") if k in data}
+    return {"month": month, "bytes": 0, "requests": 0, "files": 0,
+            "prev": prev if prev.get("month") else data.get("prev")}
+
+
+def record_upload(nbytes, nfiles=0):
+    """Add one POST to the webhook to this month's totals (best effort)."""
+    with _usage_lock:
+        data = _usage_rolled(_usage_read(), time.strftime("%Y-%m"))
+        data["bytes"] += nbytes
+        data["requests"] += 1
+        data["files"] += nfiles
+        try:
+            os.makedirs(os.path.dirname(USAGE_FILE), exist_ok=True)
+            tmp = USAGE_FILE + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(data, f)
+            os.replace(tmp, USAGE_FILE)
+        except OSError:
+            pass
+
+
+def usage_this_month():
+    with _usage_lock:
+        return _usage_rolled(_usage_read(), time.strftime("%Y-%m"))
+
+
+def usage_text():
+    u = usage_this_month()
+    return "이번 달(%s) 전송량: %s (요청 %d건, 파일 %d개)" % (
+        u["month"], human_size(u["bytes"]) if u["bytes"] else "0KB", u["requests"], u["files"])
+
+
+def _post(url, verify, body, ctype, timeout, nfiles=0):
     if not url:
         raise SendError("Iris 웹훅 주소가 설정되지 않았습니다")
     req = urllib.request.Request(url, data=body, method="POST",
@@ -686,8 +741,11 @@ def _post(url, verify, body, ctype, timeout):
     try:
         with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:
             resp.read()
+            record_upload(len(body) + REQUEST_OVERHEAD, nfiles)
             return resp.status
     except urllib.error.HTTPError as exc:
+        # The server answered, so the whole body went over the wire.
+        record_upload(len(body) + REQUEST_OVERHEAD, nfiles)
         detail = exc.read(300).decode("utf-8", "replace")
         try:
             detail = json.loads(detail).get("error", detail)
@@ -718,7 +776,7 @@ def iris_send_files(settings, text, files):
                       % (boundary, i, name, ctype)).encode() + data + b"\r\n")
     parts.append(("--%s--\r\n" % boundary).encode())
     return _post(settings["iris_url"], settings["iris_verify_tls"], b"".join(parts),
-                 "multipart/form-data; boundary=%s" % boundary, 300)
+                 "multipart/form-data; boundary=%s" % boundary, 300, nfiles=len(files))
 
 
 # --------------------------------------------------------------------------
@@ -1101,9 +1159,10 @@ class Shared:
             self.status["working"] = text
 
     def snapshot(self):
+        usage = usage_this_month()
         with self.lock:
             return {"settings": dict(self.settings), "status": dict(self.status),
-                    "history": list(self.history)}
+                    "history": list(self.history), "usage": usage}
 
 
 def human_size(n):
@@ -1566,6 +1625,7 @@ def _net_loop(shared):
                                time.strftime("%H:%M:%S", time.localtime(offline_since))))
                     if failed:
                         text += "\n그동안 전송 실패 %d건" % failed
+                text += "\n" + usage_text()
                 text += "\n버전: %s" % VERSION
                 links = settings_page_urls(getattr(shared.args, "web_port", 8091))
                 if links:
@@ -1938,6 +1998,13 @@ let loaded=false;
 const fmt=t=>t?new Date(t*1000).toLocaleString():"–";
 function say(text,ok){const m=$("msg");m.textContent=text;m.className=ok?"ok":"bad"}
 function esc(s){return String(s).replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]))}
+function hsize(b){return b>=1048576?(b/1048576).toFixed(1)+"MB":Math.max(b?1:0,Math.round(b/1024))+"KB"}
+function usageRow(u){
+  if(!u)return "";
+  let h=`<dt>이번 달 전송량</dt><dd>${hsize(u.bytes||0)} · 요청 ${u.requests||0}건, 파일 ${u.files||0}개 (${esc(u.month)})</dd>`;
+  if(u.prev&&u.prev.month)h+=`<dt>지난달 전송량</dt><dd>${hsize(u.prev.bytes||0)} · 요청 ${u.prev.requests||0}건, 파일 ${u.prev.files||0}개 (${esc(u.prev.month)})</dd>`;
+  return h;
+}
 function netRow(n){
   if(!n)return `<dt>인터넷</dt><dd>확인 중…</dd>`;
   if(!n.enabled)return `<dt>인터넷</dt><dd>감시 꺼짐</dd>`;
@@ -1978,7 +2045,8 @@ async function refresh(){
     powerRow(s.power)+
     (s.failures?`<dt>연속 실패</dt><dd class="bad">${s.failures}회: ${esc(s.last_error||"")}</dd>`:"")+
     `<dt>서비스 시작</dt><dd>${fmt(s.started)}</dd>`+
-    `<dt>버전</dt><dd>${esc(s.version||"unknown")}</dd>`;
+    `<dt>버전</dt><dd>${esc(s.version||"unknown")}</dd>`+
+    usageRow(d.usage);
   $("hist").innerHTML=d.history.length?d.history.map(h=>`<div class="hist"><time>${fmt(h.time)} ${h.ok?'<span class="ok">전송됨</span>':'<span class="bad">실패</span>'}${h.detail?" · "+esc(h.detail):""}</time>${esc(h.message)}</div>`).join(""):'<div class="hint">서비스가 시작된 뒤 보낸 메시지가 없습니다.</div>';
 }
 function collect(){
