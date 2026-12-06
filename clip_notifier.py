@@ -47,6 +47,7 @@ import tempfile
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 DEFAULT_IMAGE = "/backingfiles/cam_disk.bin"
@@ -581,6 +582,11 @@ SETTINGS_SPEC = {
     "max_upload_mb":   ("num", 1, 100),
     "file_wait":       ("num", 0, 300),
     "ffmpeg_cpu":      ("enum", ("max", "3", "2", "1"), None),
+    "gdrive_enabled":  ("bool", None, None),
+    "gdrive_client_id": ("text", 200, None),
+    "gdrive_client_secret": ("text", 200, None),
+    "gdrive_folder":   ("text", 100, None),
+    "gdrive_share":    ("bool", None, None),
     "layout_sentry":   ("enum", ("grid", "front", "both"), None),
     "layout_saved":    ("enum", ("grid", "front", "both"), None),
     "power_check":     ("bool", None, None),
@@ -616,6 +622,12 @@ def default_settings():
         # (front camera only), "both".
         "layout_sentry": "grid",
         "layout_saved": "front",
+        # Google Drive: upload there and notify only the link.
+        "gdrive_enabled": False,
+        "gdrive_client_id": "",
+        "gdrive_client_secret": "",
+        "gdrive_folder": "SentryUSB",
+        "gdrive_share": False,     # anyone with the link may view
         "power_check": True,
         "power_interval": 5.0,     # seconds between checks
         "power_cooldown": 10.0,    # minutes without undervoltage before "recovered"
@@ -701,18 +713,22 @@ def _usage_rolled(data, month):
     """`data` moved to `month`, keeping the finished month as "prev"."""
     if data.get("month") == month:
         return data
-    prev = {k: data[k] for k in ("month", "bytes", "requests", "files") if k in data}
-    return {"month": month, "bytes": 0, "requests": 0, "files": 0,
+    prev = {k: data[k] for k in ("month", "bytes", "requests", "files", "drive_bytes")
+            if k in data}
+    return {"month": month, "bytes": 0, "requests": 0, "files": 0, "drive_bytes": 0,
             "prev": prev if prev.get("month") else data.get("prev")}
 
 
-def record_upload(nbytes, nfiles=0):
-    """Add one POST to the webhook to this month's totals (best effort)."""
+def record_upload(nbytes, nfiles=0, drive=False):
+    """Add one upload (webhook POST, or a Google Drive file when `drive`)
+    to this month's totals (best effort)."""
     with _usage_lock:
         data = _usage_rolled(_usage_read(), time.strftime("%Y-%m"))
         data["bytes"] += nbytes
         data["requests"] += 1
         data["files"] += nfiles
+        if drive:
+            data["drive_bytes"] = data.get("drive_bytes", 0) + nbytes
         try:
             os.makedirs(os.path.dirname(USAGE_FILE), exist_ok=True)
             tmp = USAGE_FILE + ".tmp"
@@ -730,8 +746,11 @@ def usage_this_month():
 
 def usage_text():
     u = usage_this_month()
-    return "이번 달(%s) 전송량: %s (요청 %d건, 파일 %d개)" % (
+    text = "이번 달(%s) 전송량: %s (요청 %d건, 파일 %d개" % (
         u["month"], human_size(u["bytes"]) if u["bytes"] else "0KB", u["requests"], u["files"])
+    if u.get("drive_bytes"):
+        text += ", 구글 드라이브 %s 포함" % human_size(u["drive_bytes"])
+    return text + ")"
 
 
 def _post(url, verify, body, ctype, timeout, nfiles=0):
@@ -779,6 +798,256 @@ def iris_send_files(settings, text, files):
     parts.append(("--%s--\r\n" % boundary).encode())
     return _post(settings["iris_url"], settings["iris_verify_tls"], b"".join(parts),
                  "multipart/form-data; boundary=%s" % boundary, 300, nfiles=len(files))
+
+
+# --------------------------------------------------------------------------
+# Google Drive (optional): upload to the user's own Drive, notify a link
+# --------------------------------------------------------------------------
+# OAuth "limited input device" flow: the web page shows a code that the user
+# enters at google.com/device. Scope drive.file only lets clip-notifier see
+# the files and folder it created itself, nothing else in the Drive.
+
+GDRIVE_SCOPE = "https://www.googleapis.com/auth/drive.file"
+GDRIVE_TOKEN_FILE = os.path.join(os.path.dirname(DEFAULT_STATE), "gdrive_token.json")
+OAUTH_DEVICE_URL = "https://oauth2.googleapis.com/device/code"
+OAUTH_TOKEN_URL = "https://oauth2.googleapis.com/token"
+OAUTH_REVOKE_URL = "https://oauth2.googleapis.com/revoke"
+DRIVE_API = "https://www.googleapis.com/drive/v3"
+DRIVE_UPLOAD = "https://www.googleapis.com/upload/drive/v3/files"
+FOLDER_MIME = "application/vnd.google-apps.folder"
+
+_gdrive_lock = threading.Lock()
+_gdrive_flow = {}       # device flow shown on the web page: state, user_code, url, ...
+
+
+def _write_private_json(path, data):
+    """Write JSON readable by root only (it holds OAuth secrets/tokens)."""
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=1)
+    os.replace(tmp, path)
+
+
+def gdrive_tokens():
+    try:
+        with open(GDRIVE_TOKEN_FILE, encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _http_json(method, url, data=None, headers=None, timeout=30):
+    """(status, response headers, parsed JSON or {}); HTTP errors return
+    their status instead of raising, network errors raise SendError."""
+    req = urllib.request.Request(url, data=data, method=method, headers=headers or {})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read()
+            status, hdrs = resp.status, resp.headers
+    except urllib.error.HTTPError as exc:
+        raw, status, hdrs = exc.read(), exc.code, exc.headers
+    except (urllib.error.URLError, OSError) as exc:
+        raise SendError("구글 연결 실패: %s" % getattr(exc, "reason", exc)) from None
+    try:
+        body = json.loads(raw.decode("utf-8")) if raw else {}
+    except ValueError:
+        body = {"error": raw.decode("utf-8", "replace")[:200]}
+    return status, hdrs, body
+
+
+def _form(fields):
+    return (urllib.parse.urlencode(fields).encode("ascii"),
+            {"Content-Type": "application/x-www-form-urlencoded"})
+
+
+def _google_error(body):
+    err = body.get("error")
+    if isinstance(err, dict):
+        return err.get("message") or json.dumps(err)[:200]
+    return body.get("error_description") or err or "알 수 없는 오류"
+
+
+def gdrive_start_connect(client_id, client_secret):
+    """Begin the device flow; a background thread waits for the user to
+    approve and stores the refresh token. Returns the code to show."""
+    if not client_id or not client_secret:
+        raise ValueError("클라이언트 ID와 클라이언트 보안 비밀번호를 먼저 입력하고 저장하세요")
+    body, hdrs = _form({"client_id": client_id, "scope": GDRIVE_SCOPE})
+    status, _, d = _http_json("POST", OAUTH_DEVICE_URL, body, hdrs)
+    if status != 200:
+        raise ValueError("구글 연결 시작 실패: %s" % _google_error(d))
+    flow = {"state": "pending", "user_code": d["user_code"],
+            "url": d.get("verification_url") or d.get("verification_uri"),
+            "expires": time.time() + int(d.get("expires_in", 1800)), "error": None}
+    with _gdrive_lock:
+        _gdrive_flow.clear()
+        _gdrive_flow.update(flow)
+    threading.Thread(target=_gdrive_poll, name="gdrive-auth", daemon=True,
+                     args=(client_id, client_secret, d["device_code"],
+                           int(d.get("interval", 5)), flow["expires"])).start()
+    log("google drive: device flow started")
+    return dict(flow)
+
+
+def _gdrive_poll(client_id, client_secret, device_code, interval, expires):
+    def finish(state, error=None):
+        with _gdrive_lock:
+            if _gdrive_flow.get("expires") == expires:   # not superseded
+                _gdrive_flow.update(state=state, error=error)
+    while time.time() < expires:
+        time.sleep(interval)
+        body, hdrs = _form({"client_id": client_id, "client_secret": client_secret,
+                            "device_code": device_code,
+                            "grant_type": "urn:ietf:params:oauth:grant-type:device_code"})
+        try:
+            status, _, d = _http_json("POST", OAUTH_TOKEN_URL, body, hdrs)
+        except SendError:
+            continue
+        if status == 200 and d.get("refresh_token"):
+            data = {"client_id": client_id, "refresh_token": d["refresh_token"],
+                    "access_token": d.get("access_token"),
+                    "expiry": time.time() + int(d.get("expires_in", 3600)) - 60,
+                    "connected": time.time()}
+            try:
+                st, _, about = _http_json("GET", DRIVE_API + "/about?fields=user",
+                                          headers={"Authorization": "Bearer " + d["access_token"]})
+                if st == 200:
+                    data["email"] = (about.get("user") or {}).get("emailAddress")
+            except SendError:
+                pass
+            with _gdrive_lock:
+                _write_private_json(GDRIVE_TOKEN_FILE, data)
+            finish("connected")
+            log("google drive: connected%s" % (" as " + data["email"] if data.get("email") else ""))
+            return
+        err = d.get("error")
+        if err == "authorization_pending":
+            continue
+        if err == "slow_down":
+            interval += 5
+            continue
+        finish("error", {"access_denied": "사용자가 거부했습니다",
+                         "expired_token": "코드가 만료됐습니다"}.get(err, _google_error(d)))
+        return
+    finish("error", "코드가 만료됐습니다")
+
+
+def gdrive_disconnect():
+    tok = gdrive_tokens()
+    if tok.get("refresh_token"):
+        try:
+            body, hdrs = _form({"token": tok["refresh_token"]})
+            _http_json("POST", OAUTH_REVOKE_URL, body, hdrs, timeout=10)
+        except SendError:
+            pass
+    with _gdrive_lock:
+        try:
+            os.remove(GDRIVE_TOKEN_FILE)
+        except FileNotFoundError:
+            pass
+        _gdrive_flow.clear()
+    log("google drive: disconnected")
+
+
+def gdrive_status():
+    tok = gdrive_tokens()
+    with _gdrive_lock:
+        flow = dict(_gdrive_flow)
+    if flow.get("state") == "pending" and time.time() > flow.get("expires", 0):
+        flow.update(state="error", error="코드가 만료됐습니다")
+    return {"connected": bool(tok.get("refresh_token")), "email": tok.get("email"),
+            "folder": tok.get("folder_name"), "flow": flow or None}
+
+
+def _gdrive_access_token(s):
+    with _gdrive_lock:
+        tok = gdrive_tokens()
+        if not tok.get("refresh_token"):
+            raise SendError("구글 드라이브가 연결되지 않았습니다 (웹 설정에서 '구글 계정 연결')")
+        if tok.get("access_token") and time.time() < tok.get("expiry", 0):
+            return tok["access_token"]
+        body, hdrs = _form({"client_id": s["gdrive_client_id"],
+                            "client_secret": s["gdrive_client_secret"],
+                            "refresh_token": tok["refresh_token"],
+                            "grant_type": "refresh_token"})
+        status, _, d = _http_json("POST", OAUTH_TOKEN_URL, body, hdrs)
+        if status != 200 or not d.get("access_token"):
+            if d.get("error") == "invalid_grant":
+                raise SendError("구글 연결이 만료됐습니다. 웹 설정에서 다시 연결하세요")
+            raise SendError("구글 인증 갱신 실패: %s" % _google_error(d))
+        tok.update(access_token=d["access_token"],
+                   expiry=time.time() + int(d.get("expires_in", 3600)) - 60)
+        _write_private_json(GDRIVE_TOKEN_FILE, tok)
+        return tok["access_token"]
+
+
+def _gdrive_folder(s, auth):
+    """Id of the upload folder (created on first use, then cached)."""
+    name = (s.get("gdrive_folder") or "SentryUSB").strip()
+    tok = gdrive_tokens()
+    if tok.get("folder_id") and tok.get("folder_name") == name:
+        return tok["folder_id"]
+    q = "name = '%s' and mimeType = '%s' and trashed = false" % (
+        name.replace("\\", "\\\\").replace("'", "\\'"), FOLDER_MIME)
+    status, _, d = _http_json("GET", DRIVE_API + "/files?" + urllib.parse.urlencode(
+        {"q": q, "fields": "files(id)", "spaces": "drive"}), headers=auth)
+    if status != 200:
+        raise SendError("구글 드라이브 폴더 확인 실패: %s" % _google_error(d))
+    if d.get("files"):
+        folder = d["files"][0]["id"]
+    else:
+        status, _, d = _http_json("POST", DRIVE_API + "/files?fields=id",
+                                  json.dumps({"name": name, "mimeType": FOLDER_MIME}).encode(),
+                                  dict(auth, **{"Content-Type": "application/json"}))
+        if status not in (200, 201):
+            raise SendError("구글 드라이브 폴더 생성 실패: %s" % _google_error(d))
+        folder = d["id"]
+    with _gdrive_lock:
+        tok = gdrive_tokens()
+        if tok:
+            tok.update(folder_id=folder, folder_name=name)
+            _write_private_json(GDRIVE_TOKEN_FILE, tok)
+    return folder
+
+
+def gdrive_upload(s, path, name, ctype):
+    """Upload one file to the Drive folder; returns its web link."""
+    auth = {"Authorization": "Bearer " + _gdrive_access_token(s)}
+    folder = _gdrive_folder(s, auth)
+    with open(path, "rb") as f:
+        data = f.read()
+    meta = json.dumps({"name": name, "parents": [folder]}).encode("utf-8")
+    status, hdrs, d = _http_json(
+        "POST", DRIVE_UPLOAD + "?uploadType=resumable&fields=id,webViewLink", meta,
+        dict(auth, **{"Content-Type": "application/json; charset=UTF-8",
+                      "X-Upload-Content-Type": ctype,
+                      "X-Upload-Content-Length": str(len(data))}))
+    if status != 200 or not hdrs.get("Location"):
+        raise SendError("구글 드라이브 업로드 시작 실패: %s" % _google_error(d))
+    status, _, d = _http_json("PUT", hdrs["Location"], data, {"Content-Type": ctype},
+                              timeout=600)
+    if status not in (200, 201) or not d.get("id"):
+        raise SendError("구글 드라이브 업로드 실패: %s" % _google_error(d))
+    record_upload(len(data) + REQUEST_OVERHEAD, 1, drive=True)
+    if s.get("gdrive_share"):
+        st, _, e = _http_json("POST", DRIVE_API + "/files/%s/permissions" % d["id"],
+                              json.dumps({"role": "reader", "type": "anyone"}).encode(),
+                              dict(auth, **{"Content-Type": "application/json"}))
+        if st not in (200, 201):
+            log("google drive: share-by-link failed: %s" % _google_error(e))
+    return d.get("webViewLink") or "https://drive.google.com/file/d/%s/view" % d["id"]
+
+
+def attachment_label(filename):
+    if filename.endswith("-4cam.mp4"):
+        return "4분할 영상"
+    if filename.endswith("-front.mp4"):
+        return "전면 영상"
+    cam = filename.rsplit("-", 1)[-1].split(".")[0]
+    return "%s 사진" % CAMERA_LABELS.get(cam, cam)
 
 
 # --------------------------------------------------------------------------
@@ -1142,15 +1411,15 @@ class Shared:
     def update_settings(self, raw):
         if isinstance(raw, dict):  # an older open page may still send removed keys
             raw = {k: v for k, v in raw.items() if k in SETTINGS_SPEC}
+            # The page never receives the secret, so an empty box means
+            # "keep the stored one".
+            if raw.get("gdrive_client_secret") == "":
+                raw.pop("gdrive_client_secret")
         with self.lock:
             new = validate_settings(raw, self.settings)
-            os.makedirs(os.path.dirname(self.settings_path), exist_ok=True)
-            tmp = self.settings_path + ".tmp"
-            with open(tmp, "w", encoding="utf-8") as f:
-                json.dump(new, f, indent=1)
-            os.replace(tmp, self.settings_path)
+            _write_private_json(self.settings_path, new)   # holds the client secret
             self.settings = new
-        log("settings updated: %s" % json.dumps(new))
+        log("settings updated: %s" % json.dumps(public_settings(new)))
         self.wake.set()
         return new
 
@@ -1166,9 +1435,17 @@ class Shared:
 
     def snapshot(self):
         usage = usage_this_month()
+        gdrive = gdrive_status()
         with self.lock:
-            return {"settings": dict(self.settings), "status": dict(self.status),
-                    "history": list(self.history), "usage": usage}
+            return {"settings": public_settings(self.settings), "status": dict(self.status),
+                    "history": list(self.history), "usage": usage, "gdrive": gdrive}
+
+
+def public_settings(s):
+    """Settings safe to show on the page or in logs: no OAuth secret."""
+    out = dict(s)
+    out["gdrive_secret_set"] = bool(out.pop("gdrive_client_secret", ""))
+    return out
 
 
 def human_size(n):
@@ -1360,9 +1637,12 @@ def process_event(shared, s, prefix, key):
             return
 
         # 4. upload
+        to_drive = s["gdrive_enabled"]
         if progress:
-            send_text(shared, s, prefix + "⬆️ %s: %s %d개 업로드 중 (%s, %s)"
-                      % (label, kind_label, len(files), human_size(total), conv_text))
+            send_text(shared, s, prefix + "%s %s: %s %d개 %s 중 (%s, %s)"
+                      % ("☁️" if to_drive else "⬆️", label, kind_label, len(files),
+                         "구글 드라이브 업로드" if to_drive else "업로드",
+                         human_size(total), conv_text))
         shared.set_working("%s: 업로드" % label)
         caption = "✅ %s%s\n%s %s" % (label, " (%s)" % reason if reason else "",
                                       cam_text, kind_label)
@@ -1372,6 +1652,23 @@ def process_event(shared, s, prefix, key):
             time.strftime("%H:%M:%S", time.localtime(t_event)), ts_src,
             ", 클립 %d개 이어 붙임" % len(starts) if len(starts) > 1 else "")
         caption += "\n%s" % conv_text
+        if to_drive:
+            # Drive only: upload, then notify the links (no attachment).
+            # A Drive failure is reported, never sent as an attachment.
+            try:
+                kind = key.split("/", 1)[0]
+                links = []
+                for name, ctype, path in files:
+                    url = gdrive_upload(s, path, "%s_%s" % (kind, name), ctype)
+                    links.append("%s: %s" % (attachment_label(name), url))
+                log("uploaded %s to Google Drive: %d file(s) %s"
+                    % (label, len(files), human_size(total)))
+                send_text(shared, s, prefix + caption + "\n☁️ 구글 드라이브 ("
+                          + human_size(total) + ")\n" + "\n".join(links))
+            except SendError as exc:
+                log("google drive upload failed for %s: %s" % (label, exc))
+                send_text(shared, s, prefix + "❌ %s: 구글 드라이브 업로드 실패 (%s)" % (label, exc))
+            return
         try:
             iris_send_files(s, prefix + caption, files)
             shared.add_history(prefix + caption, True, "파일 %d개, %s" % (len(files), human_size(total)))
@@ -1937,7 +2234,7 @@ h2{font-size:13px;text-transform:uppercase;letter-spacing:.05em;color:var(--mute
 .card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:16px;margin-bottom:14px}
 .row{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:8px 0;border-top:1px solid var(--line)}
 .card>.row:first-of-type{border-top:0}.row>label{flex:1}.hint{display:block;color:var(--mute);font-size:12.5px}
-input[type=number],input[type=text],select{padding:6px 8px;border:1px solid var(--line);border-radius:8px;background:transparent;color:inherit;font:inherit}
+input[type=number],input[type=text],input[type=password],select{padding:6px 8px;border:1px solid var(--line);border-radius:8px;background:transparent;color:inherit;font:inherit}
 input[type=number]{width:100px;text-align:right}input[type=text]{width:200px}input.wide{width:100%;margin-top:6px}
 select{min-width:150px}select option{background:var(--card)}
 input[type=checkbox]{width:20px;height:20px;accent-color:var(--acc)}
@@ -1967,6 +2264,16 @@ h3.sub{font-size:14px;margin:14px 0 2px;padding-top:10px;border-top:1px solid va
 <div class="row"><label for="iris_verify_tls">인증서 검증<span class="hint">자체 서명 인증서를 쓰는 서버면 끄세요</span></label><input type="checkbox" id="iris_verify_tls"></div>
 <div class="row"><label for="progress">단계별 진행 알림<span class="hint">감지 → 준비 → 업로드 → 완료를 각각 알림</span></label><input type="checkbox" id="progress"></div>
 <div class="row"><label for="title">알림 머리말<span class="hint">비우면 SentryUSB 설정의 제목 사용</span></label><input type="text" id="title" maxlength="60"></div>
+</section>
+<section class="card"><h2>구글 드라이브</h2>
+<div class="row"><label for="gdrive_enabled">구글 드라이브에 업로드<span class="hint">켜면 영상·사진을 카카오톡에 첨부하지 않고 내 구글 드라이브에 올린 뒤, 알림에는 링크만 보냅니다. 업로드에 실패하면 첨부 대신 실패 이유를 알립니다</span></label><input type="checkbox" id="gdrive_enabled"></div>
+<div class="row stack"><label for="gdrive_client_id">OAuth 클라이언트 ID<span class="hint">Google Cloud에서 만든 "TV 및 입력 제한 기기" 유형의 클라이언트 (만드는 방법은 README)</span></label><input type="text" class="wide" id="gdrive_client_id" maxlength="200" autocomplete="off"></div>
+<div class="row stack"><label for="gdrive_client_secret">클라이언트 보안 비밀번호<span class="hint">저장한 뒤에는 화면에 다시 표시하지 않습니다. 비워 두면 저장된 값을 그대로 씁니다</span></label><input type="password" class="wide" id="gdrive_client_secret" maxlength="200" autocomplete="new-password"></div>
+<div class="row"><label for="gdrive_folder">업로드 폴더<span class="hint">내 드라이브에 이 이름의 폴더를 만들어 올립니다</span></label><input type="text" id="gdrive_folder" maxlength="100"></div>
+<div class="row"><label for="gdrive_share">링크가 있는 사람 누구나 보기<span class="hint">끄면(기본) 내 구글 계정으로 로그인해야 열립니다. 켜면 단톡방의 누구나 열 수 있지만, 영상이 링크만으로 공개됩니다</span></label><input type="checkbox" id="gdrive_share"></div>
+<div class="row"><label>연결 상태<span class="hint" id="gdstat">확인 중…</span></label><span></span></div>
+<div class="actions"><button type="button" id="gdconnect">구글 계정 연결</button><button type="button" id="gddisconnect">연결 해제</button><button type="button" id="gdtest">업로드 테스트</button></div>
+<div id="gdmsg" style="min-height:1.2em;font-size:13.5px;text-align:right;margin-top:6px;word-break:break-all"></div>
 </section>
 <section class="card"><h2>첨부 파일</h2>
 <div class="row"><label for="attach">보낼 파일</label><select id="attach"><option value="video">영상 클립 (4분할)</option><option value="photo">사진 (이벤트 시점)</option><option value="none">보내지 않음</option></select></div>
@@ -2011,7 +2318,7 @@ h3.sub{font-size:14px;margin:14px 0 2px;padding-top:10px;border-top:1px solid va
 </main><script>
 const $=id=>document.getElementById(id);
 const LABEL={front:"전면",back:"후면",left_repeater:"좌측",right_repeater:"우측",left_pillar:"좌측 필러",right_pillar:"우측 필러"};
-const bools=["enabled","notify_sentry","notify_saved","encrypt_notify","iris_verify_tls","progress","power_check","net_notify"],nums=["poll","quiet","max_wait","video_seconds","max_upload_mb","file_wait","power_interval","power_cooldown","net_interval"],texts=["title","iris_url"],sels=["attach","size_sentry","size_saved","ffmpeg_cpu","layout_sentry","layout_saved"];
+const bools=["gdrive_enabled","gdrive_share","enabled","notify_sentry","notify_saved","encrypt_notify","iris_verify_tls","progress","power_check","net_notify"],nums=["poll","quiet","max_wait","video_seconds","max_upload_mb","file_wait","power_interval","power_cooldown","net_interval"],texts=["title","iris_url","gdrive_client_id","gdrive_folder"],sels=["attach","size_sentry","size_saved","ffmpeg_cpu","layout_sentry","layout_saved"];
 let loaded=false;
 const fmt=t=>t?new Date(t*1000).toLocaleString():"–";
 function say(text,ok){const m=$("msg");m.textContent=text;m.className=ok?"ok":"bad"}
@@ -2045,6 +2352,7 @@ function powerRow(p){
   return h;
 }
 function load(d){
+  gdSecretHint(d.settings.gdrive_secret_set);
   const s=d.settings;
   for(const k of bools)$(k).checked=s[k];for(const k of nums)$(k).value=s[k];for(const k of texts)$(k).value=s[k];for(const k of sels)$(k).value=s[k];
 }
@@ -2052,6 +2360,7 @@ async function refresh(){
   const r=await fetch("api/status");const d=await r.json();
   if(!loaded){load(d);loaded=true}
   const s=d.status;
+  gdRender(d.gdrive);
   const evname=k=>k?k.split("/")[1]:"없음";
   $("latest_sentry_hint").textContent="최근 SentryClips: "+evname(s.latest_sentry)+" · 누르면 현재 설정을 저장하고 보냄";
   $("latest_saved_hint").textContent="최근 SavedClips: "+evname(s.latest_saved)+" · 누르면 현재 설정을 저장하고 보냄";
@@ -2071,7 +2380,7 @@ async function refresh(){
   $("hist").innerHTML=d.history.length?d.history.map(h=>`<div class="hist"><time>${fmt(h.time)} ${h.ok?'<span class="ok">전송됨</span>':'<span class="bad">실패</span>'}${h.detail?" · "+esc(h.detail):""}</time>${esc(h.message)}</div>`).join(""):'<div class="hint">서비스가 시작된 뒤 보낸 메시지가 없습니다.</div>';
 }
 function collect(){
-  const b={};
+  const b={gdrive_client_secret:$("gdrive_client_secret").value};
   for(const k of bools)b[k]=$(k).checked;for(const k of nums)b[k]=Number($(k).value);for(const k of texts)b[k]=$(k).value;for(const k of sels)b[k]=$(k).value;
   return b;
 }
@@ -2081,11 +2390,50 @@ async function post(path,body){
   return [r.ok,d];
 }
 $("f").addEventListener("submit",async e=>{
-  e.preventDefault();const [ok,d]=await post("api/settings",collect());
+  e.preventDefault();const typed=$("gdrive_client_secret").value!=="";const [ok,d]=await post("api/settings",collect());
+  if(ok&&typed)gdSecretHint(true);
   say(ok?"저장했습니다. 바로 적용됩니다.":"저장 실패: "+d.error,ok);refresh();
 });
 // Test buttons save what is on screen first, so a test always uses the
 // settings the user is looking at; a rejected setting stops the test.
+function gdSecretHint(set){
+  const i=$("gdrive_client_secret");i.value="";i.placeholder=set?"저장됨 (바꾸려면 새로 입력)":"";
+}
+function gdmsg(t,ok,html){const m=$("gdmsg");if(html)m.innerHTML=t;else m.textContent=t;m.className=ok?"ok":"bad"}
+function gdRender(g){
+  if(!g)return;
+  const f=g.flow;let t;
+  if(g.connected)t='<span class="ok">연결됨</span>'+(g.email?" · "+esc(g.email):"")+(g.folder?" · 폴더 "+esc(g.folder):"");
+  else if(f&&f.state==="pending")t=`<span class="bad">승인 대기</span> · <a href="${esc(f.url)}" target="_blank" rel="noopener">${esc(f.url)}</a> 에서 코드 <b>${esc(f.user_code)}</b> 입력`;
+  else if(f&&f.state==="error")t='<span class="bad">연결 실패: '+esc(f.error||"")+'</span>';
+  else t='<span class="bad">연결 안 됨</span>';
+  $("gdstat").innerHTML=t;
+}
+async function saveForGd(){
+  const typed=$("gdrive_client_secret").value!=="";
+  const ok=await saveForTest();
+  if(ok&&typed)gdSecretHint(true);
+  return ok;
+}
+$("gdconnect").addEventListener("click",async()=>{
+  gdmsg("설정 저장 중…",true);if(!await saveForGd())return;
+  const [ok,d]=await post("api/gdrive/connect");
+  if(!ok){gdmsg("연결 시작 실패: "+(d.error||""),false);return}
+  gdmsg(`휴대폰이나 PC에서 <a href="${esc(d.url)}" target="_blank" rel="noopener">${esc(d.url)}</a> 에 접속해 코드 <b>${esc(d.user_code)}</b> 를 입력하고 허용하세요. 승인되면 연결 상태가 "연결됨"으로 바뀝니다.`,true,true);
+  refresh();
+});
+$("gddisconnect").addEventListener("click",async()=>{
+  if(!confirm("구글 드라이브 연결을 해제할까요? 이미 올린 파일은 드라이브에 그대로 남습니다."))return;
+  await post("api/gdrive/disconnect");gdmsg("연결을 해제했습니다.",true);refresh();
+});
+$("gdtest").addEventListener("click",async()=>{
+  gdmsg("설정 저장 중…",true);if(!await saveForGd())return;
+  gdmsg("작은 테스트 파일을 올리는 중…",true);
+  const [ok,d]=await post("api/gdrive/test");
+  if(d.ok)gdmsg(`업로드 성공: <a href="${esc(d.url)}" target="_blank" rel="noopener">${esc(d.url)}</a>`,true,true);
+  else gdmsg("업로드 실패: "+(d.error||""),false);
+  refresh();
+});
 async function saveForTest(){
   const [ok,d]=await post("api/settings",collect());
   if(!ok)say("설정 저장 실패로 테스트하지 않았습니다: "+(d.error||""),false);
@@ -2178,7 +2526,8 @@ def start_web(shared, bind, port):
             body = self.rfile.read(length)
             if path == "/api/settings":
                 try:
-                    self._send(200, {"settings": shared.update_settings(json.loads(body or b"{}"))})
+                    new = shared.update_settings(json.loads(body or b"{}"))
+                    self._send(200, {"settings": public_settings(new)})
                 except ValueError as exc:
                     self._send(400, {"error": str(exc)})
             elif path == "/api/test":
@@ -2206,6 +2555,33 @@ def start_web(shared, bind, port):
                     return
                 shared.jobs.put(("process", [latest], True))
                 self._send(200, {"event": latest})
+            elif path == "/api/gdrive/connect":
+                s = shared.get_settings()
+                try:
+                    self._send(200, gdrive_start_connect(s["gdrive_client_id"],
+                                                         s["gdrive_client_secret"]))
+                except (ValueError, SendError) as exc:
+                    self._send(400, {"error": str(exc)})
+            elif path == "/api/gdrive/disconnect":
+                gdrive_disconnect()
+                self._send(200, {"ok": True})
+            elif path == "/api/gdrive/test":
+                s = shared.get_settings()
+                tmp = os.path.join(tempfile.gettempdir(), "clip-notifier-drive-test.txt")
+                try:
+                    with open(tmp, "w", encoding="utf-8") as f:
+                        f.write("clip-notifier Google Drive upload test %s\n"
+                                % time.strftime("%Y-%m-%d %H:%M:%S"))
+                    url = gdrive_upload(s, tmp, "clip-notifier-test-%s.txt"
+                                        % time.strftime("%Y%m%d-%H%M%S"), "text/plain")
+                    self._send(200, {"ok": True, "url": url})
+                except SendError as exc:
+                    self._send(200, {"ok": False, "error": str(exc)})
+                finally:
+                    try:
+                        os.remove(tmp)
+                    except OSError:
+                        pass
             elif path == "/api/update/run":
                 try:
                     self._send(200, {"started": True, "target": start_update()})
