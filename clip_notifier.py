@@ -73,8 +73,25 @@ MAX_DIR_BYTES = 8 * 1024 * 1024     # guards against corrupt / looping chains
 MAX_FILE_BYTES = 64 * 1024
 
 
+LOG_DIR = None                       # set by `run`: one file per day for the log page
+LOG_FILE_MAX = 2 * 1024 * 1024       # per day; /mutable is small
+_log_lock = threading.Lock()
+
+
 def log(msg):
-    print(time.strftime("%Y-%m-%d %H:%M:%S"), msg, flush=True)
+    line = "%s %s" % (time.strftime("%Y-%m-%d %H:%M:%S"), msg)
+    print(line, flush=True)
+    if not LOG_DIR:
+        return
+    path = os.path.join(LOG_DIR, time.strftime("%Y-%m-%d") + ".log")
+    with _log_lock:
+        try:
+            if os.path.exists(path) and os.path.getsize(path) > LOG_FILE_MAX:
+                return
+            with open(path, "a", encoding="utf-8") as f:
+                f.write(line + "\n")
+        except OSError:
+            pass
 
 
 class FsError(Exception):
@@ -594,6 +611,9 @@ SETTINGS_SPEC = {
     "power_cooldown":  ("num", 1, 120),
     "net_notify":      ("bool", None, None),
     "net_interval":    ("num", 10, 600),
+    "metrics_enabled": ("bool", None, None),
+    "metrics_interval": ("num", 10, 600),
+    "metrics_keep_days": ("num", 1, 90),
 }
 
 
@@ -632,6 +652,10 @@ def default_settings():
         "power_cooldown": 10.0,    # minutes without undervoltage before "recovered"
         "net_notify": True,
         "net_interval": 30.0,      # seconds between connectivity checks
+        # Temperature / voltage / CPU history for the log page.
+        "metrics_enabled": True,
+        "metrics_interval": 60.0,  # seconds between samples
+        "metrics_keep_days": 30.0, # metrics and log files older than this are deleted
     }
 
 
@@ -1829,6 +1853,289 @@ def _net_loop(shared):
 
 
 # --------------------------------------------------------------------------
+# Metrics history (temperature, voltage, CPU) for the log page
+# --------------------------------------------------------------------------
+# One CSV per local day under <state dir>/metrics, one row per sample.
+# A Pi 4 cannot measure its 5 V input, only the core voltage and the
+# undervoltage flag, so "dips" (undervoltage events the power monitor counted
+# since the previous sample) is what shows supply trouble.
+
+METRICS_DIR = None                   # set by `run`
+METRICS_COLS = ("t", "temp", "volt", "cpu", "mem", "flags", "dips")
+METRICS_MAX_POINTS = 720             # buckets returned to the chart
+METRICS_RANGES = {"1h": 3600, "6h": 6 * 3600, "24h": 86400, "3d": 3 * 86400,
+                  "7d": 7 * 86400, "30d": 30 * 86400}
+_metrics_lock = threading.Lock()
+_metrics_last = {}                   # latest sample, for the page header
+
+
+def _read_first(path):
+    try:
+        with open(path) as f:
+            return f.read()
+    except OSError:
+        return None
+
+
+def _cpu_times():
+    raw = _read_first("/proc/stat")
+    if not raw:
+        return None
+    vals = [int(x) for x in raw.split("\n", 1)[0].split()[1:]]
+    idle = vals[3] + (vals[4] if len(vals) > 4 else 0)
+    return sum(vals), idle
+
+
+def _vcgencmd(*args):
+    try:
+        res = subprocess.run(["vcgencmd"] + list(args), stdout=subprocess.PIPE,
+                             stderr=subprocess.DEVNULL, timeout=5)
+        return res.stdout.decode(errors="replace")
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+
+
+def read_metrics(prev_cpu):
+    """One sample; fields are None where the source is missing (not a Pi).
+    Returns (sample, cpu_times) - CPU use is the change since prev_cpu."""
+    out = {"t": round(time.time()), "temp": None, "volt": None, "cpu": None,
+           "mem": None, "flags": None}
+    raw = _read_first("/sys/class/thermal/thermal_zone0/temp")
+    if raw and raw.strip().lstrip("-").isdigit():
+        out["temp"] = round(int(raw) / 1000.0, 1)
+    m = re.search(r"volt=([\d.]+)V", _vcgencmd("measure_volts", "core"))
+    if m:
+        out["volt"] = round(float(m.group(1)), 4)
+    m = re.search(r"throttled=(0x[0-9a-fA-F]+)", _vcgencmd("get_throttled"))
+    if m:
+        out["flags"] = int(m.group(1), 16)
+    cur = _cpu_times()
+    if cur and prev_cpu:
+        total, idle = cur[0] - prev_cpu[0], cur[1] - prev_cpu[1]
+        if total > 0:
+            out["cpu"] = round(100.0 * (total - idle) / total, 1)
+    raw = _read_first("/proc/meminfo")
+    if raw:
+        info = dict((k, int(v.split()[0])) for k, v in
+                    (ln.split(":", 1) for ln in raw.splitlines() if ":" in ln))
+        if info.get("MemTotal") and "MemAvailable" in info:
+            out["mem"] = round(100.0 * (info["MemTotal"] - info["MemAvailable"]) / info["MemTotal"], 1)
+    return out, cur
+
+
+def _metrics_path(t):
+    return os.path.join(METRICS_DIR, time.strftime("%Y-%m-%d", time.localtime(t)) + ".csv")
+
+
+def append_metrics(sample):
+    path = _metrics_path(sample["t"])
+    row = ",".join("" if sample.get(c) is None else str(sample[c]) for c in METRICS_COLS)
+    with _metrics_lock:
+        os.makedirs(METRICS_DIR, exist_ok=True)
+        new = not os.path.exists(path)
+        with open(path, "a", encoding="utf-8") as f:
+            if new:
+                f.write(",".join(METRICS_COLS) + "\n")
+            f.write(row + "\n")
+
+
+def prune_history(keep_days):
+    """Delete metrics and log files older than keep_days (by file name)."""
+    cutoff = time.strftime("%Y-%m-%d", time.localtime(time.time() - keep_days * 86400))
+    for d in (METRICS_DIR, LOG_DIR):
+        if not d or not os.path.isdir(d):
+            continue
+        for name in os.listdir(d):
+            if re.match(r"^\d{4}-\d{2}-\d{2}\.(csv|log)$", name) and name[:10] < cutoff:
+                try:
+                    os.remove(os.path.join(d, name))
+                    log("deleted old history file %s" % name)
+                except OSError:
+                    pass
+
+
+def metrics_monitor(shared):
+    while True:
+        try:
+            _metrics_loop(shared)
+        except Exception as exc:  # noqa: BLE001 - keep sampling
+            log("metrics error: %r" % exc)
+            time.sleep(60)
+
+
+def _metrics_loop(shared):
+    prev_cpu = _cpu_times()
+    prev_events = None
+    prev_uv = False
+    last_prune = 0.0
+    time.sleep(5)                    # first CPU reading needs a gap
+    while True:
+        s = shared.get_settings()
+        if not s["metrics_enabled"]:
+            prev_cpu = _cpu_times()
+            time.sleep(10)
+            continue
+        sample, prev_cpu = read_metrics(prev_cpu)
+        with shared.lock:
+            events = (shared.status.get("power") or {}).get("events")
+        # New undervoltage events since the last sample: the power monitor's
+        # count when it runs, else a rising edge of the "now" flag.
+        uv_now = sample["flags"] is not None and bool(sample["flags"] & 0x1)
+        if events is not None:
+            dips = max(0, events - prev_events) if prev_events is not None else 0
+            prev_events = events
+        else:
+            dips = 1 if uv_now and not prev_uv else 0
+        prev_uv = uv_now
+        sample["dips"] = dips
+        try:
+            append_metrics(sample)
+        except OSError as exc:
+            log("metrics write failed: %s" % exc)
+        with _metrics_lock:
+            _metrics_last.clear()
+            _metrics_last.update(sample)
+        if time.time() - last_prune > 6 * 3600:
+            prune_history(s["metrics_keep_days"])
+            last_prune = time.time()
+        time.sleep(s["metrics_interval"])
+
+
+def _num(v):
+    if v == "":
+        return None
+    try:
+        return float(v)
+    except ValueError:
+        return None
+
+
+def load_metrics(t0, t1):
+    """Raw samples with t0 <= t < t1, oldest first."""
+    rows = []
+    if not METRICS_DIR or not os.path.isdir(METRICS_DIR):
+        return rows
+    # A day either side: the clock may have been off when a file was named.
+    first = time.strftime("%Y-%m-%d", time.localtime(t0 - 86400))
+    last = time.strftime("%Y-%m-%d", time.localtime(t1 + 86400))
+    for name in sorted(os.listdir(METRICS_DIR)):
+        if not re.match(r"^\d{4}-\d{2}-\d{2}\.csv$", name) or not first <= name[:10] <= last:
+            continue
+        with _metrics_lock:
+            try:
+                with open(os.path.join(METRICS_DIR, name), encoding="utf-8") as f:
+                    lines = f.read().splitlines()
+            except OSError:
+                continue
+        cols = lines[0].split(",") if lines else []
+        for ln in lines[1:]:
+            vals = ln.split(",")
+            if len(vals) != len(cols):
+                continue                 # torn last line after a power cut
+            r = dict(zip(cols, (_num(v) for v in vals)))
+            if r.get("t") is not None and t0 <= r["t"] < t1:
+                rows.append(r)
+    rows.sort(key=lambda r: r["t"])
+    return rows
+
+
+def _agg(vals, fn):
+    vals = [v for v in vals if v is not None]
+    return round(fn(vals), 2) if vals else None
+
+
+def bucket_metrics(rows, t0, t1, max_points=METRICS_MAX_POINTS):
+    """Average/min/max per time bucket so a month fits one chart."""
+    width = max(1.0, (t1 - t0) / max_points)
+    buckets = {}
+    for r in rows:
+        buckets.setdefault(int((r["t"] - t0) // width), []).append(r)
+    out = {k: [] for k in ("t", "n", "temp", "temp_min", "temp_max", "volt", "volt_min",
+                           "volt_max", "cpu", "cpu_max", "mem", "dips", "uv", "throttle")}
+    mean = lambda v: sum(v) / len(v)  # noqa: E731
+    for i in sorted(buckets):
+        b = buckets[i]
+        flags = [int(r["flags"]) for r in b if r.get("flags") is not None]
+        out["t"].append(round(mean([r["t"] for r in b])))
+        out["n"].append(len(b))
+        for key in ("temp", "volt"):
+            vals = [r.get(key) for r in b]
+            out[key].append(_agg(vals, mean))
+            out[key + "_min"].append(_agg(vals, min))
+            out[key + "_max"].append(_agg(vals, max))
+        out["cpu"].append(_agg([r.get("cpu") for r in b], mean))
+        out["cpu_max"].append(_agg([r.get("cpu") for r in b], max))
+        out["mem"].append(_agg([r.get("mem") for r in b], mean))
+        dips = sum(int(r.get("dips") or 0) for r in b)
+        out["dips"].append(dips)
+        out["uv"].append(1 if dips or any(f & 0x1 for f in flags) else 0)
+        out["throttle"].append(1 if any(f & 0xE for f in flags) else 0)
+    return out, width
+
+
+def metrics_summary(rows):
+    def pick(key, fn):
+        return _agg([r.get(key) for r in rows], fn)
+    return {"samples": len(rows), "temp_max": pick("temp", max), "temp_avg": pick("temp", lambda v: sum(v) / len(v)),
+            "volt_min": pick("volt", min), "cpu_avg": pick("cpu", lambda v: sum(v) / len(v)),
+            "dips": sum(int(r.get("dips") or 0) for r in rows),
+            "throttled": sum(1 for r in rows if r.get("flags") is not None and int(r["flags"]) & 0xE)}
+
+
+def metrics_api(query, interval):
+    rng = (urllib.parse.parse_qs(query).get("range") or ["24h"])[0]
+    span = METRICS_RANGES.get(rng, 86400)
+    t1 = time.time() + 60
+    t0 = t1 - span - 60
+    rows = load_metrics(t0, t1)
+    series, width = bucket_metrics(rows, t0, t1)
+    with _metrics_lock:
+        latest = dict(_metrics_last) or None
+    return {"range": rng, "from": t0, "to": t1, "bucket": width, "interval": interval,
+            "series": series, "summary": metrics_summary(rows), "latest": latest}
+
+
+def metrics_csv(query):
+    rng = (urllib.parse.parse_qs(query).get("range") or ["24h"])[0]
+    span = METRICS_RANGES.get(rng, 86400)
+    t1 = time.time() + 60
+    rows = load_metrics(t1 - span - 60, t1)
+    lines = ["time," + ",".join(METRICS_COLS[1:])]
+    for r in rows:
+        vals = []
+        for c in METRICS_COLS[1:]:
+            v = r.get(c)
+            vals.append("" if v is None else ("%d" % v if c in ("flags", "dips") else "%g" % v))
+        lines.append(time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(r["t"])) + "," + ",".join(vals))
+    return ("\n".join(lines) + "\n").encode("utf-8")
+
+
+LOG_PAGE_LINES = 3000
+
+
+def logs_api(query):
+    dates = []
+    if LOG_DIR and os.path.isdir(LOG_DIR):
+        dates = sorted((n[:10] for n in os.listdir(LOG_DIR)
+                        if re.match(r"^\d{4}-\d{2}-\d{2}\.log$", n)), reverse=True)
+    want = (urllib.parse.parse_qs(query).get("date") or [""])[0]
+    date = want if want in dates else (dates[0] if dates else None)
+    lines, total = [], 0
+    if date:
+        with _log_lock:
+            try:
+                with open(os.path.join(LOG_DIR, date + ".log"), encoding="utf-8",
+                          errors="replace") as f:
+                    lines = f.read().splitlines()
+            except OSError:
+                pass
+        total = len(lines)
+        lines = lines[-LOG_PAGE_LINES:]
+    return {"dates": dates, "date": date, "lines": lines, "total": total,
+            "truncated": total > len(lines)}
+
+
+# --------------------------------------------------------------------------
 # Encrypted dashcam clips (firmware 2026.20+ "Dashcam Clip Encryption")
 # --------------------------------------------------------------------------
 
@@ -1872,11 +2179,21 @@ def handle_encrypted(shared, state, current_enc, now, s, forget_after):
 # --------------------------------------------------------------------------
 
 def run(args):
+    global LOG_DIR, METRICS_DIR
+    data_dir = os.path.dirname(os.path.abspath(args.state))
+    LOG_DIR = os.path.join(data_dir, "logs")
+    METRICS_DIR = os.path.join(data_dir, "metrics")
+    for d in (LOG_DIR, METRICS_DIR):
+        try:
+            os.makedirs(d, exist_ok=True)
+        except OSError:
+            pass
     shared = Shared(args)
     start_web(shared, args.web_bind, args.web_port)
     threading.Thread(target=worker, args=(shared,), name="worker", daemon=True).start()
     threading.Thread(target=power_monitor, args=(shared,), name="power", daemon=True).start()
     threading.Thread(target=net_monitor, args=(shared,), name="net", daemon=True).start()
+    threading.Thread(target=metrics_monitor, args=(shared,), name="metrics", daemon=True).start()
     s = shared.get_settings()
     log("clip-notifier %s starting: image=%s poll=%ss quiet=%ss max_wait=%ss web=%s:%d"
         % (VERSION, args.image, s["poll"], s["quiet"], s["max_wait"], args.web_bind, args.web_port))
@@ -2117,7 +2434,7 @@ dl{display:grid;grid-template-columns:auto 1fr;gap:4px 16px;margin:0}dt{color:va
 .hist time{color:var(--mute);font-size:12.5px;display:block}
 h3.sub{font-size:14px;margin:14px 0 2px;padding-top:10px;border-top:1px solid var(--line)}
 </style></head><body><main>
-<h1>Clip Notifier</h1>
+<h1 style="display:flex;justify-content:space-between;align-items:baseline">Clip Notifier <a href="logs" style="font-size:14px;font-weight:normal">그래프·로그 →</a></h1>
 <form id="f">
 <section class="card"><h2>감지</h2>
 <div class="row"><label for="enabled">알림 켜기</label><input type="checkbox" id="enabled"></div>
@@ -2170,6 +2487,12 @@ h3.sub{font-size:14px;margin:14px 0 2px;padding-top:10px;border-top:1px solid va
 <div class="row"><label for="power_interval">확인 주기 (초)<span class="hint">2–600</span></label><input type="number" id="power_interval" min="2" max="600" step="1"></div>
 <div class="row"><label for="power_cooldown">정상화 판단 (분)<span class="hint">이 시간 동안 다시 안 떨어지면 정상화 알림, 1–120</span></label><input type="number" id="power_cooldown" min="1" max="120" step="1"></div>
 </section>
+<section class="card"><h2>기록</h2>
+<div class="row"><label for="metrics_enabled">온도·전압 기록<span class="hint">CPU 온도, 코어 전압, CPU·메모리 사용률, 전원 부족을 주기적으로 저장해 로그 페이지에서 그래프로 보여 줍니다</span></label><input type="checkbox" id="metrics_enabled"></div>
+<div class="row"><label for="metrics_interval">기록 주기 (초)<span class="hint">10–600</span></label><input type="number" id="metrics_interval" min="10" max="600" step="1"></div>
+<div class="row"><label for="metrics_keep_days">보관 기간 (일)<span class="hint">이보다 오래된 기록과 로그 파일은 지웁니다, 1–90</span></label><input type="number" id="metrics_keep_days" min="1" max="90" step="1"></div>
+<div class="row"><label>로그 페이지<span class="hint">온도·전압 그래프와 서비스 로그</span></label><a href="logs">그래프와 로그 보기 →</a></div>
+</section>
 <div class="card">
 <div class="actions"><button type="button" id="test">텍스트 테스트</button><button class="primary" type="submit">저장</button></div>
 <div id="msg"></div>
@@ -2187,7 +2510,7 @@ h3.sub{font-size:14px;margin:14px 0 2px;padding-top:10px;border-top:1px solid va
 </main><script>
 const $=id=>document.getElementById(id);
 const LABEL={front:"전면",back:"후면",left_repeater:"좌측",right_repeater:"우측",left_pillar:"좌측 필러",right_pillar:"우측 필러"};
-const bools=["gdrive_enabled","gdrive_share","enabled","notify_sentry","notify_saved","encrypt_notify","iris_verify_tls","progress","power_check","net_notify"],nums=["poll","quiet","max_wait","video_seconds","max_upload_mb","file_wait","power_interval","power_cooldown","net_interval"],texts=["title","iris_url","gdrive_folder"],sels=["attach","size_sentry","size_saved","ffmpeg_cpu","layout_sentry","layout_saved"];
+const bools=["gdrive_enabled","gdrive_share","enabled","notify_sentry","notify_saved","encrypt_notify","iris_verify_tls","progress","power_check","net_notify","metrics_enabled"],nums=["poll","quiet","max_wait","video_seconds","max_upload_mb","file_wait","power_interval","power_cooldown","net_interval","metrics_interval","metrics_keep_days"],texts=["title","iris_url","gdrive_folder"],sels=["attach","size_sentry","size_saved","ffmpeg_cpu","layout_sentry","layout_saved"];
 let loaded=false;
 const fmt=t=>t?new Date(t*1000).toLocaleString():"–";
 function say(text,ok){const m=$("msg");m.textContent=text;m.className=ok?"ok":"bad"}
@@ -2345,6 +2668,177 @@ refresh();setInterval(refresh,3000);
 """
 
 
+LOGS_PAGE = r"""<!doctype html>
+<html lang="ko"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Clip Notifier · 로그</title>
+<style>
+:root{color-scheme:light dark;--bg:#f6f7f9;--card:#fff;--fg:#1d2330;--mute:#6b7280;--line:#e3e6eb;--grid:#eef0f3;--acc:#2563eb;--ok:#15803d;--bad:#dc2626;--warn:#d97706}
+@media (prefers-color-scheme:dark){:root{--bg:#0f1115;--card:#181b21;--fg:#e6e8ec;--mute:#9aa1ad;--line:#2a2f38;--grid:#22262e;--acc:#60a5fa;--ok:#4ade80;--bad:#f87171;--warn:#fbbf24}}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif}
+main{max-width:960px;margin:0 auto;padding:20px 16px 48px}
+h1{font-size:20px;margin:4px 0 16px;display:flex;justify-content:space-between;align-items:baseline}h1 a{font-size:14px;font-weight:normal}
+h2{font-size:13px;text-transform:uppercase;letter-spacing:.05em;color:var(--mute);margin:0 0 10px}
+a{color:var(--acc)}
+.card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:16px;margin-bottom:14px}
+.bar{display:flex;flex-wrap:wrap;gap:6px;align-items:center}
+.bar button{font:inherit;font-size:14px;padding:5px 12px;border-radius:8px;border:1px solid var(--line);background:transparent;color:inherit;cursor:pointer}
+.bar button[aria-pressed=true]{background:var(--acc);border-color:var(--acc);color:#fff}
+.bar .sp{flex:1}.hint{color:var(--mute);font-size:12.5px}
+.tiles{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:10px;margin-top:12px}
+.tile{border:1px solid var(--line);border-radius:10px;padding:8px 12px}
+.tile .k{font-size:12.5px;color:var(--mute)}.tile .v{font-size:22px;font-weight:600;font-variant-numeric:tabular-nums}
+.tile .s{font-size:12px;color:var(--mute)}
+.chart{position:relative;margin-top:6px}.chart+h3{margin-top:18px}
+h3{font-size:14px;margin:0;display:flex;justify-content:space-between;gap:8px}h3 span{font-weight:normal;color:var(--mute);font-size:12.5px}
+svg{display:block;width:100%;overflow:visible;touch-action:pan-y}
+svg text{fill:var(--mute);font-size:11px;font-variant-numeric:tabular-nums}
+.tip{position:absolute;pointer-events:none;background:var(--card);border:1px solid var(--line);border-radius:8px;padding:6px 9px;font-size:12.5px;white-space:nowrap;box-shadow:0 2px 8px rgba(0,0,0,.15);display:none;z-index:2}
+.tip b{font-variant-numeric:tabular-nums}
+.legend{display:flex;flex-wrap:wrap;gap:4px 14px;font-size:12.5px;color:var(--mute);margin-top:8px}
+.legend i{display:inline-block;width:12px;height:12px;border-radius:3px;vertical-align:-2px;margin-right:5px}
+.empty{color:var(--mute);padding:30px 0;text-align:center}
+#log{max-height:520px;overflow:auto;font:12px/1.45 ui-monospace,SFMono-Regular,Consolas,monospace;white-space:pre-wrap;word-break:break-all;background:rgba(127,127,127,.08);border-radius:8px;padding:8px;margin-top:10px}
+#log .e{color:var(--bad)}#log .w{color:var(--warn)}#log .o{color:var(--ok)}
+select,input[type=search]{padding:5px 8px;border:1px solid var(--line);border-radius:8px;background:transparent;color:inherit;font:inherit;font-size:14px}
+select option{background:var(--card)}
+</style></head><body><main>
+<h1>그래프 · 로그 <a href="./">← 설정</a></h1>
+<section class="card">
+<div class="bar" id="ranges"></div>
+<div class="tiles" id="tiles"></div>
+</section>
+<section class="card" id="charts"><h2>온도 · 전압</h2><div class="empty">불러오는 중…</div></section>
+<section class="card"><h2>서비스 로그</h2>
+<div class="bar"><select id="date"></select><input type="search" id="q" placeholder="검색 (예: undervoltage, sent)"><label class="hint"><input type="checkbox" id="onlyimp"> 중요한 줄만</label><span class="sp"></span><span class="hint" id="lcount"></span></div>
+<div id="log"></div>
+</section>
+</main><script>
+const $=id=>document.getElementById(id);
+const RANGES=[["1h","1시간"],["6h","6시간"],["24h","24시간"],["3d","3일"],["7d","7일"],["30d","30일"]];
+let range=localStorage.getItem("cn_range")||"24h",data=null,hoverI=null;
+const esc=s=>String(s).replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+const pad=n=>String(n).padStart(2,"0");
+function tlabel(t,span){const d=new Date(t*1000);const hm=pad(d.getHours())+":"+pad(d.getMinutes());return span>2*86400?(d.getMonth()+1)+"/"+d.getDate()+(span<=7*86400?" "+pad(d.getHours())+"시":""):hm}
+function tfull(t){const d=new Date(t*1000);return (d.getMonth()+1)+"/"+d.getDate()+" "+pad(d.getHours())+":"+pad(d.getMinutes())}
+const CHARTS=[
+ {key:"temp",min:"temp_min",max:"temp_max",title:"CPU 온도",unit:"°C",dec:1,floor:30,ceil:85,ref:[80,"온도 제한 80°C"]},
+ {key:"volt",min:"volt_min",max:"volt_max",title:"코어 전압",unit:"V",dec:3,note:"Pi 4는 5V 입력 전압을 직접 잴 수 없어, 빨간 구간(전원 부족 플래그)이 입력 전원 상태입니다"},
+ {key:"cpu",max:"cpu_max",title:"CPU 사용률",unit:"%",dec:0,floor:0,ceil:100,fixed:true},
+ {key:"mem",title:"메모리 사용률",unit:"%",dec:0,floor:0,ceil:100,fixed:true},
+];
+function renderRanges(){
+  $("ranges").innerHTML=RANGES.map(([k,l])=>`<button type="button" data-r="${k}" aria-pressed="${k===range}">${l}</button>`).join("")+
+    `<span class="sp"></span><a class="hint" id="csv" href="api/metrics.csv?range=${range}" download="clip-notifier-${range}.csv">CSV 받기</a>`;
+  for(const b of $("ranges").querySelectorAll("button"))b.onclick=()=>{range=b.dataset.r;localStorage.setItem("cn_range",range);renderRanges();loadMetrics()};
+}
+function tile(k,v,s,cls){return `<div class="tile"><div class="k">${k}</div><div class="v ${cls||""}">${v}</div>${s?`<div class="s">${s}</div>`:""}</div>`}
+function fmtv(v,dec,unit){return v==null?"–":Number(v).toFixed(dec)+unit}
+function renderTiles(){
+  const L=data.latest||{},S=data.summary;const rl=RANGES.find(r=>r[0]===range)[1];
+  const thr=L.flags!=null&&(L.flags&0xE),uv=L.flags!=null&&(L.flags&1);
+  $("tiles").innerHTML=
+    tile("현재 온도",fmtv(L.temp,1,"°C"),L.t?tfull(L.t)+" 기준":"기록 없음",L.temp>=80?"bad":"")+
+    tile("코어 전압",fmtv(L.volt,3,"V"),uv?'<span style="color:var(--bad)">⚠ 지금 전원 부족</span>':(thr?'<span style="color:var(--warn)">⚠ 스로틀 중</span>':"전원 정상"))+
+    tile("CPU · 메모리",fmtv(L.cpu,0,"%")+" · "+fmtv(L.mem,0,"%"),"")+
+    tile(rl+" 최고 온도",fmtv(S.temp_max,1,"°C"),"평균 "+fmtv(S.temp_avg,1,"°C"),S.temp_max>=80?"bad":"")+
+    tile(rl+" 전원 부족",S.dips+"회",S.throttled?"스로틀 기록 "+S.throttled+"회":"스로틀 없음",S.dips?"bad":"");
+}
+function niceTicks(lo,hi,n){const span=hi-lo||1;const step0=span/n;const mag=Math.pow(10,Math.floor(Math.log10(step0)));const step=[1,2,2.5,5,10].map(m=>m*mag).find(s=>s>=step0);const out=[];for(let v=Math.ceil(lo/step)*step;v<=hi+1e-9;v+=step)out.push(+v.toFixed(6));return out}
+function timeTicks(t0,t1,w){const span=t1-t0;const n=Math.max(2,Math.floor(w/90));const steps=[600,1800,3600,7200,10800,21600,43200,86400,172800,604800];const st=steps.find(s=>span/s<=n)||604800;const off=new Date().getTimezoneOffset()*60;const out=[];for(let t=Math.ceil((t0-off)/st)*st+off;t<t1;t+=st)out.push(t);return out}
+function chartsHTML(){
+  if(!data.series.t.length)return `<h2>온도 · 전압</h2><div class="empty">이 기간에 기록이 없습니다. 설정의 '기록'이 켜져 있으면 ${Math.round(data.interval)}초마다 쌓입니다.</div>`;
+  return `<h2>온도 · 전압</h2>`+CHARTS.map((c,i)=>`<h3>${c.title} <span id="cv${i}"></span></h3><div class="chart" id="c${i}"><svg></svg><div class="tip"></div></div>`+(c.note?`<div class="hint" style="margin:2px 0 6px">${c.note}</div>`:"")).join("")+
+    `<div class="legend"><span><i style="background:var(--acc)"></i>평균</span><span><i style="background:var(--acc);opacity:.2"></i>구간 최소–최대</span><span><i style="background:var(--bad);opacity:.35"></i>전원 부족</span><span><i style="background:var(--warn);opacity:.35"></i>스로틀(클럭·온도 제한)</span><span>· 끊긴 선 = 기록 없음(Pi 꺼짐)</span></div>`;
+}
+const H=150,M={l:44,r:8,t:8,b:22};
+function draw(){
+  $("charts").innerHTML=chartsHTML();
+  if(!data.series.t.length)return;
+  const S=data.series,T=S.t,t0=data.from,t1=data.to;
+  const gap=Math.max(data.interval*3,data.bucket*2.5);
+  CHARTS.forEach((c,i)=>{
+    const box=$("c"+i),svg=box.querySelector("svg"),W=box.clientWidth||600;
+    svg.setAttribute("viewBox",`0 0 ${W} ${H}`);svg.setAttribute("height",H);
+    const vals=[].concat(S[c.key],c.min?S[c.min]:[],c.max?S[c.max]:[]).filter(v=>v!=null);
+    let lo=Math.min(...vals),hi=Math.max(...vals);
+    if(!vals.length){lo=0;hi=1}
+    if(c.fixed){lo=c.floor;hi=c.ceil}else{const p=(hi-lo)*.15||Math.max(Math.abs(hi)*.02,.5);lo-=p;hi+=p;if(c.ref&&hi>=c.ref[0]-8)hi=Math.max(hi,c.ref[0]+2)}
+    const ticks=niceTicks(lo,hi,4);lo=Math.min(lo,ticks[0]);hi=Math.max(hi,ticks[ticks.length-1]);
+    const x=t=>M.l+(t-t0)/(t1-t0)*(W-M.l-M.r),y=v=>M.t+(1-(v-lo)/(hi-lo))*(H-M.t-M.b);
+    let g="";
+    // flag bands first, under everything
+    const bw=Math.max(2,(W-M.l-M.r)*data.bucket/(t1-t0));
+    T.forEach((t,j)=>{if(S.uv[j])g+=`<rect x="${x(t)-bw/2}" y="${M.t}" width="${bw}" height="${H-M.t-M.b}" fill="var(--bad)" opacity=".3"/>`;else if(S.throttle[j])g+=`<rect x="${x(t)-bw/2}" y="${M.t}" width="${bw}" height="${H-M.t-M.b}" fill="var(--warn)" opacity=".3"/>`});
+    for(const v of ticks)g+=`<line x1="${M.l}" x2="${W-M.r}" y1="${y(v)}" y2="${y(v)}" stroke="var(--grid)"/><text x="${M.l-6}" y="${y(v)+4}" text-anchor="end">${+v.toFixed(c.dec>1?2:c.dec)}</text>`;
+    for(const t of timeTicks(t0,t1,W))g+=`<text x="${x(t)}" y="${H-6}" text-anchor="middle">${tlabel(t,t1-t0)}</text>`;
+    g+=`<line x1="${M.l}" x2="${W-M.r}" y1="${H-M.b}" y2="${H-M.b}" stroke="var(--line)"/>`;
+    if(c.ref&&c.ref[0]<=hi)g+=`<line x1="${M.l}" x2="${W-M.r}" y1="${y(c.ref[0])}" y2="${y(c.ref[0])}" stroke="var(--bad)" stroke-dasharray="4 4" opacity=".7"/><text x="${W-M.r}" y="${y(c.ref[0])-4}" text-anchor="end">${c.ref[1]}</text>`;
+    // segments split at gaps / missing values
+    const segs=[];let cur=[];
+    T.forEach((t,j)=>{const v=S[c.key][j];if(v==null||(cur.length&&t-T[cur[cur.length-1]]>gap)){if(cur.length)segs.push(cur);cur=[]}if(v!=null)cur.push(j)});
+    if(cur.length)segs.push(cur);
+    for(const sg of segs){
+      if(c.min||c.max){const top=sg.map(j=>`${x(T[j])},${y(c.max?S[c.max][j]:S[c.key][j])}`),bot=sg.slice().reverse().map(j=>`${x(T[j])},${y(c.min?S[c.min][j]:S[c.key][j])}`);g+=`<polygon points="${top.concat(bot).join(" ")}" fill="var(--acc)" opacity=".18"/>`}
+      if(sg.length===1)g+=`<circle cx="${x(T[sg[0]])}" cy="${y(S[c.key][sg[0]])}" r="2.5" fill="var(--acc)"/>`;
+      else g+=`<polyline points="${sg.map(j=>`${x(T[j])},${y(S[c.key][j])}`).join(" ")}" fill="none" stroke="var(--acc)" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>`;
+    }
+    g+=`<line class="xh" y1="${M.t}" y2="${H-M.b}" stroke="var(--fg)" opacity=".35" style="display:none"/><circle class="dot" r="4" fill="var(--acc)" stroke="var(--card)" stroke-width="2" style="display:none"/>`;
+    svg.innerHTML=g;svg._x=x;svg._y=y;svg._W=W;
+    const move=e=>{const r=svg.getBoundingClientRect();const px=(e.clientX-r.left)*W/r.width;const t=t0+(px-M.l)/(W-M.l-M.r)*(t1-t0);
+      let best=0,bd=1e18;T.forEach((tt,j)=>{const d=Math.abs(tt-t);if(d<bd){bd=d;best=j}});hover(bd<=gap?best:null)};
+    svg.onpointermove=move;svg.onpointerdown=move;svg.onpointerleave=()=>hover(null);
+  });
+  hover(hoverI);
+}
+function hover(j){
+  hoverI=j;const S=data.series;
+  CHARTS.forEach((c,i)=>{
+    const box=$("c"+i);if(!box)return;const svg=box.querySelector("svg"),tip=box.querySelector(".tip"),xh=svg.querySelector(".xh"),dot=svg.querySelector(".dot");
+    if(j==null||j>=S.t.length){xh.style.display=dot.style.display=tip.style.display="none";$("cv"+i).textContent="";return}
+    const t=S.t[j],v=S[c.key][j],X=svg._x(t);
+    xh.setAttribute("x1",X);xh.setAttribute("x2",X);xh.style.display="";
+    if(v!=null){dot.setAttribute("cx",X);dot.setAttribute("cy",svg._y(v));dot.style.display=""}else dot.style.display="none";
+    let h=`${tfull(t)}<br><b>${fmtv(v,c.dec,c.unit)}</b>`;
+    if(S.n[j]>1&&(c.min||c.max))h+=` <span class="hint">(${c.min?fmtv(S[c.min][j],c.dec,""):""}${c.min&&c.max?"–":""}${c.max?(c.min?"":"최고 ")+fmtv(S[c.max][j],c.dec,c.unit):""})</span>`;
+    if(i===0){if(S.uv[j])h+=`<br><span style="color:var(--bad)">⚠ 전원 부족${S.dips[j]?" "+S.dips[j]+"회":""}</span>`;if(S.throttle[j])h+=`<br><span style="color:var(--warn)">⚠ 스로틀</span>`}
+    tip.innerHTML=h;tip.style.display="block";
+    const rw=box.clientWidth,px=X*rw/svg._W;tip.style.top="4px";
+    tip.style.left=(px>rw*.6?px-tip.offsetWidth-10:px+10)+"px";
+    $("cv"+i).textContent=fmtv(v,c.dec,c.unit);
+  });
+}
+async function loadMetrics(){
+  try{data=await (await fetch("api/metrics?range="+range)).json()}catch(e){$("charts").innerHTML='<h2>온도 · 전압</h2><div class="empty">불러오기 실패</div>';return}
+  hoverI=null;renderTiles();draw();
+}
+let lastW=0;window.addEventListener("resize",()=>{const w=$("charts").clientWidth;if(data&&w!==lastW){lastW=w;draw()}});
+// ---- log viewer
+let logData=null;
+const IMP=/(fail|error|undervoltage|offline|online|recovered|sent|new event|starting|encrypt|update|실패|오류)/i;
+function lineClass(l){return /(fail|error|traceback|실패|오류)/i.test(l)?"e":/(undervoltage|offline|encrypt)/i.test(l)?"w":/(sent|recovered|online|starting)/i.test(l)?"o":""}
+function renderLog(){
+  if(!logData)return;
+  const q=$("q").value.trim().toLowerCase(),imp=$("onlyimp").checked;
+  const lines=logData.lines.filter(l=>(!q||l.toLowerCase().includes(q))&&(!imp||IMP.test(l)));
+  const el=$("log"),atEnd=el.scrollTop+el.clientHeight>=el.scrollHeight-20;
+  el.innerHTML=lines.length?lines.map(l=>{const c=lineClass(l);return c?`<span class="${c}">${esc(l)}</span>`:esc(l)}).join("\n"):'<span class="hint">'+(logData.date?"일치하는 줄이 없습니다":"아직 로그 파일이 없습니다 (이 버전 설치 후부터 저장)")+'</span>';
+  $("lcount").textContent=logData.date?`${lines.length}줄`+(logData.truncated?` (마지막 ${logData.lines.length}줄만, 전체 ${logData.total}줄)`:""):"";
+  if(atEnd||!el._init){el.scrollTop=el.scrollHeight;el._init=1}
+}
+async function loadLogs(keep){
+  const sel=$("date");const want=keep&&sel.value?"?date="+sel.value:"";
+  try{logData=await (await fetch("api/logs"+want)).json()}catch(e){return}
+  sel.innerHTML=logData.dates.map(d=>`<option${d===logData.date?" selected":""}>${d}</option>`).join("")||"<option>로그 없음</option>";
+  renderLog();
+}
+$("date").onchange=()=>{$("log")._init=0;loadLogs(true)};$("q").oninput=renderLog;$("onlyimp").onchange=renderLog;
+renderRanges();loadMetrics();loadLogs(false);
+setInterval(()=>{if(["1h","6h","24h"].includes(range))loadMetrics();if(logData&&logData.date===(logData.dates[0]||null))loadLogs(true)},30000);
+</script></body></html>
+"""
+
+
 def start_web(shared, bind, port):
     class Handler(http.server.BaseHTTPRequestHandler):
         server_version = "clip-notifier"
@@ -2362,7 +2856,7 @@ def start_web(shared, bind, port):
             self.wfile.write(data)
 
         def do_GET(self):
-            path = self.path.split("?", 1)[0]
+            path, _, query = self.path.partition("?")
             if path in ("/", "/index.html"):
                 self._send(200, PAGE.encode("utf-8"), "text/html; charset=utf-8")
             elif path == "/api/status":
@@ -2371,6 +2865,14 @@ def start_web(shared, bind, port):
                 self._send(200, check_update(force="force=1" in self.path))
             elif path == "/api/update/status":
                 self._send(200, update_status())
+            elif path in ("/logs", "/logs.html"):
+                self._send(200, LOGS_PAGE.encode("utf-8"), "text/html; charset=utf-8")
+            elif path == "/api/metrics":
+                self._send(200, metrics_api(query, shared.get_settings()["metrics_interval"]))
+            elif path == "/api/metrics.csv":
+                self._send(200, metrics_csv(query), "text/csv; charset=utf-8")
+            elif path == "/api/logs":
+                self._send(200, logs_api(query))
             else:
                 self._send(404, {"error": "not found"})
 
