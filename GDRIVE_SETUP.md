@@ -1,0 +1,93 @@
+# 구글 드라이브 업로드 설정
+
+clip-notifier가 이벤트 영상·사진을 카카오톡에 첨부하는 대신 **내 구글 드라이브**에 올리고, 알림에는 링크만 보내도록 설정하는 방법입니다. clip-notifier 설치와 기본 설정은 [README](README.md)를 보세요.
+
+웹 설정의 "구글 드라이브에 업로드"를 켜면, 변환한 영상·사진을 카카오톡에 첨부하지 않고 **내 구글 드라이브**에 올립니다. 알림에는 설명과 링크만 보냅니다.
+
+업로드는 각자 자기 구글 계정에 만든 작은 **Apps Script 웹 앱**이 맡습니다. 웹 앱은 만든 사람의 계정으로 실행되므로, 파일은 각자의 드라이브에 저장됩니다. clip-notifier에는 그 웹 앱 주소 하나만 넣으면 됩니다. Google Cloud 프로젝트나 OAuth 설정은 필요 없습니다.
+
+- **업로드 위치:** 내 드라이브의 `SentryUSB` 폴더입니다(웹 설정에서 이름 변경 가능). 같은 이름의 폴더가 없으면 새로 만들고, 있으면 그 폴더를 씁니다. 파일 이름은 `SentryClips_2026-12-01_23-24-40-4cam.mp4`처럼 붙습니다.
+- **업로드 실패 시:** 카카오톡 첨부로 대신 보내지 않고, 실패 이유만 알립니다.
+- **공유 범위:** 기본은 비공개라서 내 구글 계정으로 로그인해야 링크가 열립니다. "링크가 있는 사람 누구나 보기"를 켜면 단톡방의 다른 사람도 열 수 있지만, 영상이 링크만으로 공개됩니다.
+- **파일 크기:** 파일 하나당 35MB까지입니다. 웹 앱 요청 한도가 약 50MB이고, 파일을 글자(base64)로 바꿔 보내면 크기가 약 1/3 늘기 때문입니다. "작게"·"보통" 영상은 2~10MB라 충분합니다.
+- **주소 보안:** 웹 앱 주소는 **비밀번호처럼 다루세요.** 주소를 아는 사람은 그 폴더에 파일을 올릴 수 있습니다. clip-notifier는 이 주소를 Pi에 root만 읽을 수 있게 저장하고, 웹 페이지에는 끝부분만 보여 줍니다. 주소가 새어 나가면 Apps Script에서 기존 배포를 보관(삭제)하고 새로 배포한 주소로 바꾸세요.
+- **전송량:** 드라이브로 올린 양도 월 전송량에 포함되고, 따로 표시됩니다.
+
+## 1. 웹 앱 만들기 (처음 한 번)
+
+1. [script.google.com](https://script.google.com)에 내 구글 계정으로 들어가 **새 프로젝트**를 만듭니다. 프로젝트 이름은 예를 들어 `clip-notifier-drive`로 합니다.
+2. 기본으로 있는 `Code.gs`의 내용을 모두 지우고, 아래 코드를 그대로 붙여 넣은 뒤 저장합니다. 저장소의 [`gdrive-webapp.gs`](gdrive-webapp.gs)와 같은 코드입니다.
+
+```javascript
+/**
+ * clip-notifier: Google Drive upload web app.
+ *
+ * Paste this whole file into a new Apps Script project (script.google.com),
+ * then Deploy > New deployment > Web app with
+ *   Execute as: Me    Who has access: Anyone
+ * and put the web app URL (…/exec) into clip-notifier's settings page.
+ *
+ * It runs as you, so files land in your own Drive. clip-notifier sends one
+ * file per request (base64 JSON); this saves it in the folder it names and
+ * returns the file link. Keep the web app URL private: anyone who has it
+ * can upload into that folder. To change it, create a new deployment.
+ */
+const VERSION = 1;
+const DEFAULT_FOLDER = "SentryUSB";
+
+function doPost(e) {
+  try {
+    const req = JSON.parse(e.postData.contents);
+    if (req.action === "ping") {
+      return reply({ ok: true, version: VERSION });
+    }
+    if (req.action !== "upload" || !req.name || !req.data) {
+      return reply({ ok: false, version: VERSION, error: "bad request" });
+    }
+    const folder = getFolder(req.folder || DEFAULT_FOLDER);
+    const blob = Utilities.newBlob(Utilities.base64Decode(req.data),
+                                   req.mimeType || "application/octet-stream", req.name);
+    const file = folder.createFile(blob);
+    if (req.share) {
+      file.setSharing(DriveApp.Access.ANYONE_WITH_LINK, DriveApp.Permission.VIEW);
+    }
+    return reply({ ok: true, version: VERSION, id: file.getId(), url: file.getUrl(),
+                   name: file.getName(), size: file.getSize(), folder: folder.getName() });
+  } catch (err) {
+    return reply({ ok: false, version: VERSION, error: String(err) });
+  }
+}
+
+function doGet() {
+  return reply({ ok: true, version: VERSION, app: "clip-notifier-drive" });
+}
+
+function getFolder(name) {
+  const found = DriveApp.getFoldersByName(name);
+  return found.hasNext() ? found.next() : DriveApp.createFolder(name);
+}
+
+function reply(obj) {
+  return ContentService.createTextOutput(JSON.stringify(obj))
+    .setMimeType(ContentService.MimeType.JSON);
+}
+```
+
+3. 오른쪽 위 **배포 → 새 배포**를 누르고, 유형 선택(톱니바퀴)에서 **웹 앱**을 고릅니다.
+   - **다음 사용자 인증 정보로 실행:** 나
+   - **액세스 권한이 있는 사용자:** 모든 사용자
+4. **배포**를 누르면 권한 승인 창이 뜹니다. 내 계정을 고르고 허용합니다.
+   - "Google에서 확인하지 않은 앱" 경고가 나오면 **고급 → (프로젝트 이름)(으)로 이동(안전하지 않음)**을 누릅니다. 내가 직접 만든 스크립트라서 나오는 경고입니다.
+   - 이 스크립트는 드라이브에 폴더와 파일을 만들기 위해 드라이브 접근 권한을 요청합니다. 위 코드는 받은 파일을 지정한 폴더에 저장하고 링크를 돌려주는 일만 합니다.
+5. 배포가 끝나면 나오는 **웹 앱 URL**(`https://script.google.com/macros/s/…/exec`)을 복사합니다.
+
+## 2. clip-notifier에 연결
+
+1. 웹 설정 "구글 드라이브" 칸의 **구글 드라이브 웹 앱 주소**에 복사한 URL을 붙여 넣습니다.
+2. **업로드 테스트**를 누릅니다. 설정이 저장되고, 작은 텍스트 파일을 올려 그 링크를 보여 줍니다. 링크가 내 드라이브의 `SentryUSB` 폴더 안 파일로 열리면 성공입니다.
+3. **구글 드라이브에 업로드**를 켜고 저장합니다. 그다음 SentryClips나 SavedClips 테스트 버튼으로 실제 영상이 드라이브 링크로 오는지 확인합니다.
+
+## 스크립트를 바꿨을 때
+
+- **다시 배포해야 반영됩니다:** Apps Script 코드를 고치면 **배포 → 배포 관리 → (연필 아이콘) → 버전: 새 버전 → 배포**로 다시 배포해야 반영됩니다. 이렇게 하면 주소는 그대로입니다.
+- **오래된 스크립트 알림:** clip-notifier가 더 새로운 스크립트를 기대하면, 웹 페이지 상태에 "웹 앱 스크립트가 오래됐습니다"라고 표시합니다. 그때는 위 코드로 바꾸고 다시 배포하세요.

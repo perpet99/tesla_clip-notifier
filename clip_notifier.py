@@ -2135,8 +2135,9 @@ h3.sub{font-size:14px;margin:14px 0 2px;padding-top:10px;border-top:1px solid va
 <div class="row"><label for="title">알림 머리말<span class="hint">비우면 SentryUSB 설정의 제목 사용</span></label><input type="text" id="title" maxlength="60"></div>
 </section>
 <section class="card"><h2>구글 드라이브</h2>
+<div class="row"><label>설정 방법<span class="hint">처음 한 번, 내 구글 계정에 업로드용 웹 앱을 만들어 그 주소를 아래에 넣습니다 (약 5분)</span></label><a href="https://github.com/perpet99/tesla_clip-notifier/blob/main/GDRIVE_SETUP.md" target="_blank" rel="noopener">설정 방법 보기 ↗</a></div>
 <div class="row"><label for="gdrive_enabled">구글 드라이브에 업로드<span class="hint">켜면 영상·사진을 카카오톡에 첨부하지 않고 내 구글 드라이브에 올린 뒤, 알림에는 링크만 보냅니다. 업로드에 실패하면 첨부 대신 실패 이유를 알립니다</span></label><input type="checkbox" id="gdrive_enabled"></div>
-<div class="row stack"><label for="gdrive_webapp_url">구글 드라이브 웹 앱 주소<span class="hint">README의 코드를 내 Apps Script 프로젝트에 붙여 넣고 웹 앱으로 배포한 주소(https://script.google.com/…/exec). 비밀번호처럼 다루세요 — 저장 후에는 끝부분만 표시하고, 비워 두면 저장된 주소를 그대로 씁니다</span></label><input type="text" class="wide" id="gdrive_webapp_url" maxlength="500" autocomplete="off" spellcheck="false"></div>
+<div class="row stack"><label for="gdrive_webapp_url">구글 드라이브 웹 앱 주소<span class="hint"><a href="https://github.com/perpet99/tesla_clip-notifier/blob/main/GDRIVE_SETUP.md" target="_blank" rel="noopener">설정 방법</a>대로 내 Apps Script 프로젝트에 코드를 붙여 넣고 웹 앱으로 배포한 주소(https://script.google.com/…/exec). 비밀번호처럼 다루세요 — 저장 후에는 끝부분만 표시하고, 비워 두면 저장된 주소를 그대로 씁니다</span></label><input type="text" class="wide" id="gdrive_webapp_url" maxlength="500" autocomplete="off" spellcheck="false"></div>
 <div class="row"><label for="gdrive_folder">업로드 폴더<span class="hint">내 드라이브에 이 이름의 폴더를 만들어 올립니다</span></label><input type="text" id="gdrive_folder" maxlength="100"></div>
 <div class="row"><label for="gdrive_share">링크가 있는 사람 누구나 보기<span class="hint">끄면(기본) 내 구글 계정으로 로그인해야 열립니다. 켜면 단톡방의 누구나 열 수 있지만, 영상이 링크만으로 공개됩니다</span></label><input type="checkbox" id="gdrive_share"></div>
 <div class="row"><label>상태<span class="hint" id="gdstat">확인 중…</span></label><span></span></div>
@@ -2274,7 +2275,7 @@ function gdRender(g){
   let t=g.url_set?'<span class="ok">웹 앱 주소 설정됨</span>':'<span class="bad">웹 앱 주소 없음</span>';
   const l=g.last;
   if(l)t+=" · 마지막 "+fmt(l.time)+" "+(l.ok?'<span class="ok">성공</span>'+(l.folder?" (폴더 "+esc(l.folder)+")":""):'<span class="bad">실패: '+esc(l.error||"")+'</span>');
-  if(g.script_outdated)t+=` · <span class="bad">웹 앱 스크립트가 오래됐습니다 (v${esc(l.version)} → v${g.expected_version}). README의 최신 코드로 바꾸고 다시 배포하세요</span>`;
+  if(g.script_outdated)t+=` · <span class="bad">웹 앱 스크립트가 오래됐습니다 (v${esc(l.version)} → v${g.expected_version}). <a href="https://github.com/perpet99/tesla_clip-notifier/blob/main/GDRIVE_SETUP.md" target="_blank" rel="noopener">설정 방법</a>의 최신 코드로 바꾸고 다시 배포하세요</span>`;
   $("gdstat").innerHTML=t;
 }
 async function saveForGd(){
