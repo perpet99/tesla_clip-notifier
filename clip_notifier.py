@@ -575,7 +575,8 @@ SETTINGS_SPEC = {
     "iris_verify_tls": ("bool", None, None),
     "progress":        ("bool", None, None),
     "attach":          ("enum", ("photo", "video", "none"), None),
-    "size":            ("enum", SIZE_ORDER, None),
+    "size_sentry":     ("enum", SIZE_ORDER, None),
+    "size_saved":      ("enum", SIZE_ORDER, None),
     "video_seconds":   ("num", 5, 60),
     "max_upload_mb":   ("num", 1, 100),
     "file_wait":       ("num", 0, 300),
@@ -605,7 +606,8 @@ def default_settings():
         "iris_verify_tls": False,
         "progress": True,
         "attach": "video",
-        "size": "medium",
+        "size_sentry": "medium",   # per event type: original | medium | small
+        "size_saved": "medium",
         "video_seconds": 20.0,
         "max_upload_mb": 45.0,
         "file_wait": 90.0,
@@ -1105,6 +1107,10 @@ class Shared:
         try:
             with open(self.settings_path, encoding="utf-8") as f:
                 stored = json.load(f)
+            # The single "size" setting became one per event type.
+            if stored.get("size") in SIZE_ORDER:
+                stored.setdefault("size_sentry", stored["size"])
+                stored.setdefault("size_saved", stored["size"])
             stored = {k: v for k, v in stored.items() if k in SETTINGS_SPEC}
             self.settings = validate_settings(stored, self.settings)
         except FileNotFoundError:
@@ -1254,7 +1260,9 @@ def process_event(shared, s, prefix, key):
 
         # 2. copy clips out of the image
         # Per-event-type layout: grid (4분할) | front (전면만) | both.
-        layout = s["layout_sentry"] if key.startswith("SentryClips/") else s["layout_saved"]
+        is_sentry = key.startswith("SentryClips/")
+        layout = s["layout_sentry"] if is_sentry else s["layout_saved"]
+        size = s["size_sentry"] if is_sentry else s["size_saved"]
         if layout in ("front", "both") and "front" not in names:
             layout = "grid"   # no front clip: fall back to what exists
         want_grid = layout in ("grid", "both")
@@ -1274,7 +1282,7 @@ def process_event(shared, s, prefix, key):
         if progress:
             send_text(shared, s, prefix + "🎞️ %s: %s %s 준비 중 (%s)"
                       % (label, cam_text, kind_label,
-                         {"original": "원본", "medium": "보통", "small": "작게"}[s["size"]]))
+                         {"original": "원본", "medium": "보통", "small": "작게"}[size]))
         shared.set_working("%s: 파일 추출" % label)
         # A photo needs only the clip holding the event; a video takes every
         # clip overlapping the window, so a cut near a boundary keeps both
@@ -1308,7 +1316,7 @@ def process_event(shared, s, prefix, key):
         # 3. convert (shrinking further if over the upload limit)
         offset = max(0.0, t_event - start)
         limit = s["max_upload_mb"] * 1024 * 1024
-        size_levels = list(SIZE_ORDER[SIZE_ORDER.index(s["size"]):])
+        size_levels = list(SIZE_ORDER[SIZE_ORDER.index(size):])
         files = []
         conv_started = time.time()
         tries = 0
@@ -1727,7 +1735,11 @@ def run(args):
                                      events_on_disk=len(current),
                                      encrypted_on_disk=len(current_enc),
                                      latest_event=max(current, key=lambda k: k.split("/", 1)[1])
-                                     if current else None)
+                                     if current else None,
+                                     latest_sentry=max((k for k in current if k.startswith("SentryClips/")),
+                                                       default=None),
+                                     latest_saved=max((k for k in current if k.startswith("SavedClips/")),
+                                                      default=None))
         except Exception as exc:  # noqa: BLE001 - car may be mid-write
             failures += 1
             if failures in (1, 10) or failures % 360 == 0:
@@ -1937,6 +1949,7 @@ dl{display:grid;grid-template-columns:auto 1fr;gap:4px 16px;margin:0}dt{color:va
 .ok{color:var(--ok)}.bad{color:var(--bad)}#msg{min-height:1.5em;font-size:13.5px;text-align:right;margin-top:8px}
 .hist{border-top:1px solid var(--line);padding:8px 0;white-space:pre-wrap;font-size:13.5px;word-break:break-word}.hist:first-child{border-top:0}
 .hist time{color:var(--mute);font-size:12.5px;display:block}
+h3.sub{font-size:14px;margin:14px 0 2px;padding-top:10px;border-top:1px solid var(--line)}
 </style></head><body><main>
 <h1>Clip Notifier</h1>
 <form id="f">
@@ -1958,11 +1971,16 @@ dl{display:grid;grid-template-columns:auto 1fr;gap:4px 16px;margin:0}dt{color:va
 <section class="card"><h2>첨부 파일</h2>
 <div class="row"><label for="attach">보낼 파일</label><select id="attach"><option value="video">영상 클립 (4분할)</option><option value="photo">사진 (이벤트 시점)</option><option value="none">보내지 않음</option></select></div>
 <div class="row"><label>카메라<span class="hint">사진은 4장, 영상은 4분할 1개 (↖전면 ↗후면 ↙좌측 ↘우측)</span></label><span>전면 · 후면 · 좌측 · 우측</span></div>
-<div class="row"><label for="size">파일 크기<span class="hint">사진: 원본 / 960px / 640px · 4분할 영상: 2560×1920 / 1280×960 / 640×480</span></label><select id="size"><option value="original">원본</option><option value="medium">보통</option><option value="small">작게</option></select></div>
 <div class="row"><label for="ffmpeg_cpu">영상 변환 CPU 제한<span class="hint">4코어 중 ffmpeg가 쓸 최대치. 낮추면 변환은 느려지지만 전력 소모와 전원 부족 위험이 줄어듭니다 (Pi 4, 보통·20초 실측: 제한 없음 약 40초, 2코어 약 100초)</span></label><select id="ffmpeg_cpu"><option value="max">제한 없음</option><option value="3">3코어 (75%)</option><option value="2">2코어 (50%)</option><option value="1">1코어 (25%)</option></select></div>
-<div class="row"><label for="layout_sentry">SentryClips 영상 구성<span class="hint">감시 모드 이벤트에 보낼 카메라</span></label><select id="layout_sentry"><option value="grid">4분할</option><option value="front">전면만</option><option value="both">4분할 + 전면</option></select></div>
-<div class="row"><label for="layout_saved">SavedClips 영상 구성<span class="hint">수동 저장·경적 저장 이벤트에 보낼 카메라</span></label><select id="layout_saved"><option value="grid">4분할</option><option value="front">전면만</option><option value="both">4분할 + 전면</option></select></div>
-<div class="row"><label>영상 구성 안내<span class="hint">전면만: 전면 카메라를 크게(가로 원본 1280 / 보통 960 / 작게 640, 원래 화면 비율 유지), 변환이 가장 빠름 · 4분할 + 전면: 두 영상을 함께 보냄 · 사진일 때 전면만이면 전면 사진 1장</span></label></div>
+<h3 class="sub">SentryClips <span class="hint" style="display:inline">감시 모드 이벤트</span></h3>
+<div class="row"><label for="layout_sentry">영상 구성</label><select id="layout_sentry"><option value="grid">4분할</option><option value="front">전면만</option><option value="both">4분할 + 전면</option></select></div>
+<div class="row"><label for="size_sentry">파일 크기</label><select id="size_sentry"><option value="original">원본</option><option value="medium">보통</option><option value="small">작게</option></select></div>
+<div class="row"><label>테스트<span class="hint" id="latest_sentry_hint">최근 SentryClips 이벤트로 지금 설정대로 보냄</span></label><button type="button" id="testev_sentry">SentryClips 테스트</button></div>
+<h3 class="sub">SavedClips <span class="hint" style="display:inline">수동 저장·경적 저장 이벤트</span></h3>
+<div class="row"><label for="layout_saved">영상 구성</label><select id="layout_saved"><option value="grid">4분할</option><option value="front">전면만</option><option value="both">4분할 + 전면</option></select></div>
+<div class="row"><label for="size_saved">파일 크기</label><select id="size_saved"><option value="original">원본</option><option value="medium">보통</option><option value="small">작게</option></select></div>
+<div class="row"><label>테스트<span class="hint" id="latest_saved_hint">최근 SavedClips 이벤트로 지금 설정대로 보냄</span></label><button type="button" id="testev_saved">SavedClips 테스트</button></div>
+<div class="row"><label>안내<span class="hint">파일 크기 — 사진: 원본 / 960px / 640px · 4분할: 2560×1920 / 1280×960 / 640×480 · 전면만: 가로 1280 / 960 / 640 (원래 비율). 전면만이 변환이 가장 빠르고, 4분할 + 전면은 두 영상을 함께 보냄. 사진일 때 전면만이면 전면 사진 1장. 테스트는 저장된 설정으로 실행되니 바꾼 뒤에는 먼저 저장하세요.</span></label></div>
 <div class="row"><label for="video_seconds">영상 길이 (초)<span class="hint">이벤트 시점 앞뒤로 자를 길이, 5–60</span></label><input type="number" id="video_seconds" min="5" max="60" step="1"></div>
 <div class="row"><label for="max_upload_mb">최대 전송 크기 (MB)<span class="hint">넘으면 한 단계씩 더 줄여 봄, 1–100</span></label><input type="number" id="max_upload_mb" min="1" max="100" step="1"></div>
 <div class="row"><label for="file_wait">파일 저장 대기 (초)<span class="hint">차가 클립 쓰기를 마칠 때까지 기다리는 최대 시간, 0–300</span></label><input type="number" id="file_wait" min="0" max="300" step="1"></div>
@@ -1977,7 +1995,7 @@ dl{display:grid;grid-template-columns:auto 1fr;gap:4px 16px;margin:0}dt{color:va
 <div class="row"><label for="power_cooldown">정상화 판단 (분)<span class="hint">이 시간 동안 다시 안 떨어지면 정상화 알림, 1–120</span></label><input type="number" id="power_cooldown" min="1" max="120" step="1"></div>
 </section>
 <div class="card">
-<div class="actions"><button type="button" id="test">텍스트 테스트</button><button type="button" id="testev">최근 이벤트로 테스트</button><button class="primary" type="submit">저장</button></div>
+<div class="actions"><button type="button" id="test">텍스트 테스트</button><button class="primary" type="submit">저장</button></div>
 <div id="msg"></div>
 </div>
 </form>
@@ -1993,7 +2011,7 @@ dl{display:grid;grid-template-columns:auto 1fr;gap:4px 16px;margin:0}dt{color:va
 </main><script>
 const $=id=>document.getElementById(id);
 const LABEL={front:"전면",back:"후면",left_repeater:"좌측",right_repeater:"우측",left_pillar:"좌측 필러",right_pillar:"우측 필러"};
-const bools=["enabled","notify_sentry","notify_saved","encrypt_notify","iris_verify_tls","progress","power_check","net_notify"],nums=["poll","quiet","max_wait","video_seconds","max_upload_mb","file_wait","power_interval","power_cooldown","net_interval"],texts=["title","iris_url"],sels=["attach","size","ffmpeg_cpu","layout_sentry","layout_saved"];
+const bools=["enabled","notify_sentry","notify_saved","encrypt_notify","iris_verify_tls","progress","power_check","net_notify"],nums=["poll","quiet","max_wait","video_seconds","max_upload_mb","file_wait","power_interval","power_cooldown","net_interval"],texts=["title","iris_url"],sels=["attach","size_sentry","size_saved","ffmpeg_cpu","layout_sentry","layout_saved"];
 let loaded=false;
 const fmt=t=>t?new Date(t*1000).toLocaleString():"–";
 function say(text,ok){const m=$("msg");m.textContent=text;m.className=ok?"ok":"bad"}
@@ -2034,6 +2052,9 @@ async function refresh(){
   const r=await fetch("api/status");const d=await r.json();
   if(!loaded){load(d);loaded=true}
   const s=d.status;
+  const evname=k=>k?k.split("/")[1]:"없음";
+  $("latest_sentry_hint").textContent="최근 SentryClips: "+evname(s.latest_sentry)+" · 저장된 설정으로 보냄";
+  $("latest_saved_hint").textContent="최근 SavedClips: "+evname(s.latest_saved)+" · 저장된 설정으로 보냄";
   $("st").innerHTML=
     `<dt>마지막 확인</dt><dd>${fmt(s.last_scan)} ${s.last_scan_ok===false?'<span class="bad">실패</span>':s.last_scan_ok?'<span class="ok">정상</span>':""}</dd>`+
     `<dt>디스크의 이벤트</dt><dd>${s.events_on_disk}개${s.latest_event?" · 최근 "+esc(s.latest_event):""}</dd>`+
@@ -2067,8 +2088,8 @@ $("test").addEventListener("click",async()=>{
   say("보내는 중…",true);const [ok,d]=await post("api/test");
   say(d.ok?"테스트 메시지를 보냈습니다.":"전송 실패: "+(d.error||""),d.ok);refresh();
 });
-$("testev").addEventListener("click",async()=>{
-  const [ok,d]=await post("api/test-event");
+for(const kind of ["SentryClips","SavedClips"])$(kind==="SentryClips"?"testev_sentry":"testev_saved").addEventListener("click",async()=>{
+  const [ok,d]=await post("api/test-event",{kind});
   say(ok?`${d.event} 이벤트로 테스트를 시작했습니다. 진행 상황은 아래에 표시됩니다.`:"시작 실패: "+d.error,ok);refresh();
 });
 function vsay(t,ok){const m=$("vmsg");m.textContent=t;m.className=ok?"ok":"bad"}
@@ -2162,9 +2183,17 @@ def start_web(shared, bind, port):
                     shared.add_history(text, False, str(exc))
                     self._send(200, {"ok": False, "error": str(exc)})
             elif path == "/api/test-event":
-                latest = shared.snapshot()["status"]["latest_event"]
+                # Optional {"kind": "SentryClips" | "SavedClips"}: the newest
+                # event of that type; otherwise the newest of any type.
+                try:
+                    kind = (json.loads(body or b"{}") or {}).get("kind")
+                except ValueError:
+                    kind = None
+                st = shared.snapshot()["status"]
+                latest = {"SentryClips": st.get("latest_sentry"),
+                          "SavedClips": st.get("latest_saved")}.get(kind, st["latest_event"])
                 if not latest:
-                    self._send(400, {"error": "디스크에 이벤트가 없습니다"})
+                    self._send(400, {"error": "디스크에 %s 이벤트가 없습니다" % (kind or "")})
                     return
                 shared.jobs.put(("process", [latest], True))
                 self._send(200, {"event": latest})
