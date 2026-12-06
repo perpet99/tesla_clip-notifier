@@ -1975,12 +1975,12 @@ h3.sub{font-size:14px;margin:14px 0 2px;padding-top:10px;border-top:1px solid va
 <h3 class="sub">SentryClips <span class="hint" style="display:inline">감시 모드 이벤트</span></h3>
 <div class="row"><label for="layout_sentry">영상 구성</label><select id="layout_sentry"><option value="grid">4분할</option><option value="front">전면만</option><option value="both">4분할 + 전면</option></select></div>
 <div class="row"><label for="size_sentry">파일 크기</label><select id="size_sentry"><option value="original">원본</option><option value="medium">보통</option><option value="small">작게</option></select></div>
-<div class="row"><label>테스트<span class="hint" id="latest_sentry_hint">최근 SentryClips 이벤트로 지금 설정대로 보냄</span></label><button type="button" id="testev_sentry">SentryClips 테스트</button></div>
+<div class="row"><label>테스트<span class="hint" id="latest_sentry_hint">최근 SentryClips 이벤트로, 현재 설정을 저장하고 보냄</span></label><button type="button" id="testev_sentry">SentryClips 테스트</button></div>
 <h3 class="sub">SavedClips <span class="hint" style="display:inline">수동 저장·경적 저장 이벤트</span></h3>
 <div class="row"><label for="layout_saved">영상 구성</label><select id="layout_saved"><option value="grid">4분할</option><option value="front">전면만</option><option value="both">4분할 + 전면</option></select></div>
 <div class="row"><label for="size_saved">파일 크기</label><select id="size_saved"><option value="original">원본</option><option value="medium">보통</option><option value="small">작게</option></select></div>
-<div class="row"><label>테스트<span class="hint" id="latest_saved_hint">최근 SavedClips 이벤트로 지금 설정대로 보냄</span></label><button type="button" id="testev_saved">SavedClips 테스트</button></div>
-<div class="row"><label>안내<span class="hint">파일 크기 — 사진: 원본 / 960px / 640px · 4분할: 2560×1920 / 1280×960 / 640×480 · 전면만: 가로 1280 / 960 / 640 (원래 비율). 전면만이 변환이 가장 빠르고, 4분할 + 전면은 두 영상을 함께 보냄. 사진일 때 전면만이면 전면 사진 1장. 테스트는 저장된 설정으로 실행되니 바꾼 뒤에는 먼저 저장하세요.</span></label></div>
+<div class="row"><label>테스트<span class="hint" id="latest_saved_hint">최근 SavedClips 이벤트로, 현재 설정을 저장하고 보냄</span></label><button type="button" id="testev_saved">SavedClips 테스트</button></div>
+<div class="row"><label>안내<span class="hint">파일 크기 — 사진: 원본 / 960px / 640px · 4분할: 2560×1920 / 1280×960 / 640×480 · 전면만: 가로 1280 / 960 / 640 (원래 비율). 전면만이 변환이 가장 빠르고, 4분할 + 전면은 두 영상을 함께 보냄. 사진일 때 전면만이면 전면 사진 1장. 테스트 버튼은 화면의 설정을 먼저 저장한 뒤 실행합니다.</span></label></div>
 <div class="row"><label for="video_seconds">영상 길이 (초)<span class="hint">이벤트 시점 앞뒤로 자를 길이, 5–60</span></label><input type="number" id="video_seconds" min="5" max="60" step="1"></div>
 <div class="row"><label for="max_upload_mb">최대 전송 크기 (MB)<span class="hint">넘으면 한 단계씩 더 줄여 봄, 1–100</span></label><input type="number" id="max_upload_mb" min="1" max="100" step="1"></div>
 <div class="row"><label for="file_wait">파일 저장 대기 (초)<span class="hint">차가 클립 쓰기를 마칠 때까지 기다리는 최대 시간, 0–300</span></label><input type="number" id="file_wait" min="0" max="300" step="1"></div>
@@ -2053,8 +2053,8 @@ async function refresh(){
   if(!loaded){load(d);loaded=true}
   const s=d.status;
   const evname=k=>k?k.split("/")[1]:"없음";
-  $("latest_sentry_hint").textContent="최근 SentryClips: "+evname(s.latest_sentry)+" · 저장된 설정으로 보냄";
-  $("latest_saved_hint").textContent="최근 SavedClips: "+evname(s.latest_saved)+" · 저장된 설정으로 보냄";
+  $("latest_sentry_hint").textContent="최근 SentryClips: "+evname(s.latest_sentry)+" · 누르면 현재 설정을 저장하고 보냄";
+  $("latest_saved_hint").textContent="최근 SavedClips: "+evname(s.latest_saved)+" · 누르면 현재 설정을 저장하고 보냄";
   $("st").innerHTML=
     `<dt>마지막 확인</dt><dd>${fmt(s.last_scan)} ${s.last_scan_ok===false?'<span class="bad">실패</span>':s.last_scan_ok?'<span class="ok">정상</span>':""}</dd>`+
     `<dt>디스크의 이벤트</dt><dd>${s.events_on_disk}개${s.latest_event?" · 최근 "+esc(s.latest_event):""}</dd>`+
@@ -2084,13 +2084,22 @@ $("f").addEventListener("submit",async e=>{
   e.preventDefault();const [ok,d]=await post("api/settings",collect());
   say(ok?"저장했습니다. 바로 적용됩니다.":"저장 실패: "+d.error,ok);refresh();
 });
+// Test buttons save what is on screen first, so a test always uses the
+// settings the user is looking at; a rejected setting stops the test.
+async function saveForTest(){
+  const [ok,d]=await post("api/settings",collect());
+  if(!ok)say("설정 저장 실패로 테스트하지 않았습니다: "+(d.error||""),false);
+  return ok;
+}
 $("test").addEventListener("click",async()=>{
-  say("보내는 중…",true);const [ok,d]=await post("api/test");
-  say(d.ok?"테스트 메시지를 보냈습니다.":"전송 실패: "+(d.error||""),d.ok);refresh();
+  say("설정 저장 중…",true);if(!await saveForTest())return;
+  say("저장했습니다. 보내는 중…",true);const [ok,d]=await post("api/test");
+  say(d.ok?"설정을 저장하고 테스트 메시지를 보냈습니다.":"전송 실패: "+(d.error||""),d.ok);refresh();
 });
 for(const kind of ["SentryClips","SavedClips"])$(kind==="SentryClips"?"testev_sentry":"testev_saved").addEventListener("click",async()=>{
+  say("설정 저장 중…",true);if(!await saveForTest())return;
   const [ok,d]=await post("api/test-event",{kind});
-  say(ok?`${d.event} 이벤트로 테스트를 시작했습니다. 진행 상황은 아래에 표시됩니다.`:"시작 실패: "+d.error,ok);refresh();
+  say(ok?`설정을 저장하고 ${d.event} 이벤트로 테스트를 시작했습니다. 진행 상황은 아래에 표시됩니다.`:"시작 실패: "+d.error,ok);refresh();
 });
 function vsay(t,ok){const m=$("vmsg");m.textContent=t;m.className=ok?"ok":"bad"}
 let vlatest=null,vpoll=null;
