@@ -82,32 +82,93 @@ Discord 웹훅 형식을 씁니다.
 
 웹 설정의 "구글 드라이브에 업로드"를 켜면, 변환한 영상·사진을 카카오톡에 첨부하지 않고 **내 구글 드라이브**에 올립니다. 알림에는 설명과 링크만 보냅니다.
 
-- **업로드 위치:** 내 드라이브의 `SentryUSB` 폴더입니다(이름 변경 가능). 파일 이름은 `SentryClips_2026-12-01_23-24-40-4cam.mp4`처럼 붙습니다.
+업로드는 각자 자기 구글 계정에 만든 작은 **Apps Script 웹 앱**이 맡습니다. 웹 앱은 만든 사람의 계정으로 실행되므로, 파일은 각자의 드라이브에 저장됩니다. clip-notifier에는 그 웹 앱 주소 하나만 넣으면 됩니다. Google Cloud 프로젝트나 OAuth 설정은 필요 없습니다.
+
+- **업로드 위치:** 내 드라이브의 `SentryUSB` 폴더입니다(웹 설정에서 이름 변경 가능). 같은 이름의 폴더가 없으면 새로 만들고, 있으면 그 폴더를 씁니다. 파일 이름은 `SentryClips_2026-12-01_23-24-40-4cam.mp4`처럼 붙습니다.
 - **업로드 실패 시:** 카카오톡 첨부로 대신 보내지 않고, 실패 이유만 알립니다.
-- **권한 범위:** `drive.file` 권한만 씁니다. clip-notifier가 직접 만든 폴더와 파일만 다룰 수 있고, 드라이브의 다른 파일은 보거나 건드리지 못합니다.
 - **공유 범위:** 기본은 비공개라서 내 구글 계정으로 로그인해야 링크가 열립니다. "링크가 있는 사람 누구나 보기"를 켜면 단톡방의 다른 사람도 열 수 있지만, 영상이 링크만으로 공개됩니다.
-- **보안:** 클라이언트 보안 비밀번호와 로그인 토큰은 Pi의 `/mutable/clip-notifier/` 안에 root만 읽을 수 있게 저장합니다. 웹 페이지와 상태 API에는 비밀번호를 내보내지 않습니다.
+- **파일 크기:** 파일 하나당 35MB까지입니다. 웹 앱 요청 한도가 약 50MB이고, 파일을 글자(base64)로 바꿔 보내면 크기가 약 1/3 늘기 때문입니다. "작게"·"보통" 영상은 2~10MB라 충분합니다.
+- **주소 보안:** 웹 앱 주소는 **비밀번호처럼 다루세요.** 주소를 아는 사람은 그 폴더에 파일을 올릴 수 있습니다. clip-notifier는 이 주소를 Pi에 root만 읽을 수 있게 저장하고, 웹 페이지에는 끝부분만 보여 줍니다. 주소가 새어 나가면 Apps Script에서 기존 배포를 보관(삭제)하고 새로 배포한 주소로 바꾸세요.
 - **전송량:** 드라이브로 올린 양도 월 전송량에 포함되고, 따로 표시됩니다.
 
-### 처음 한 번: Google Cloud에서 OAuth 클라이언트 만들기
+### 1. 웹 앱 만들기 (처음 한 번)
 
-Pi에는 브라우저가 없어서 Google의 기기 인증 방식("TV 및 입력 제한 기기")을 씁니다. 이를 위해 내 Google Cloud 프로젝트에 OAuth 클라이언트가 하나 필요합니다.
+1. [script.google.com](https://script.google.com)에 내 구글 계정으로 들어가 **새 프로젝트**를 만듭니다. 프로젝트 이름은 예를 들어 `clip-notifier-drive`로 합니다.
+2. 기본으로 있는 `Code.gs`의 내용을 모두 지우고, 아래 코드를 그대로 붙여 넣은 뒤 저장합니다. 저장소의 [`gdrive-webapp.gs`](gdrive-webapp.gs)와 같은 코드입니다.
 
-1. [Google Cloud 콘솔](https://console.cloud.google.com/)에서 새 프로젝트를 만듭니다.
-2. **API 및 서비스 → 라이브러리**에서 **Google Drive API**를 찾아 **사용**을 누릅니다.
-3. **OAuth 동의 화면**(Google Auth Platform)을 설정합니다.
-   - 사용자 유형은 **외부**로 하고, 앱 이름과 이메일을 입력합니다.
-   - 앱이 "테스트" 상태면 **연결이 7일마다 만료**됩니다. 계속 쓰려면 **대상(Audience) → 앱 게시(프로덕션으로)**를 누르세요. `drive.file`은 민감하지 않은 권한이라 Google 검수 없이 게시할 수 있습니다. 게시하지 않고 쓰려면 테스트 사용자에 내 계정을 추가하고, 7일마다 다시 연결하면 됩니다.
-4. **사용자 인증 정보 → 사용자 인증 정보 만들기 → OAuth 클라이언트 ID**에서 애플리케이션 유형을 **TV 및 입력 제한 기기**로 만듭니다. 만들어진 **클라이언트 ID**와 **클라이언트 보안 비밀번호**를 복사합니다.
+```javascript
+/**
+ * clip-notifier: Google Drive upload web app.
+ *
+ * Paste this whole file into a new Apps Script project (script.google.com),
+ * then Deploy > New deployment > Web app with
+ *   Execute as: Me    Who has access: Anyone
+ * and put the web app URL (…/exec) into clip-notifier's settings page.
+ *
+ * It runs as you, so files land in your own Drive. clip-notifier sends one
+ * file per request (base64 JSON); this saves it in the folder it names and
+ * returns the file link. Keep the web app URL private: anyone who has it
+ * can upload into that folder. To change it, create a new deployment.
+ */
+const VERSION = 1;
+const DEFAULT_FOLDER = "SentryUSB";
 
-### clip-notifier에 연결
+function doPost(e) {
+  try {
+    const req = JSON.parse(e.postData.contents);
+    if (req.action === "ping") {
+      return reply({ ok: true, version: VERSION });
+    }
+    if (req.action !== "upload" || !req.name || !req.data) {
+      return reply({ ok: false, version: VERSION, error: "bad request" });
+    }
+    const folder = getFolder(req.folder || DEFAULT_FOLDER);
+    const blob = Utilities.newBlob(Utilities.base64Decode(req.data),
+                                   req.mimeType || "application/octet-stream", req.name);
+    const file = folder.createFile(blob);
+    if (req.share) {
+      file.setSharing(DriveApp.Access.ANYONE_WITH_LINK, DriveApp.Permission.VIEW);
+    }
+    return reply({ ok: true, version: VERSION, id: file.getId(), url: file.getUrl(),
+                   name: file.getName(), size: file.getSize(), folder: folder.getName() });
+  } catch (err) {
+    return reply({ ok: false, version: VERSION, error: String(err) });
+  }
+}
 
-1. 웹 설정 "구글 드라이브" 칸에 클라이언트 ID와 보안 비밀번호를 넣습니다.
-2. **구글 계정 연결**을 누릅니다. 화면에 나온 주소(`https://www.google.com/device`)에 휴대폰이나 PC로 접속해, 표시된 코드를 입력하고 허용합니다. "확인되지 않은 앱" 경고가 나오면 **고급 → (앱 이름)(으)로 이동**을 누릅니다.
-3. 연결 상태가 "연결됨 · 내 이메일"로 바뀌면 **업로드 테스트**를 눌러, 작은 텍스트 파일의 링크가 열리는지 확인합니다.
-4. **구글 드라이브에 업로드**를 켜고 저장합니다. 그다음 SentryClips나 SavedClips 테스트 버튼으로 실제 영상이 드라이브 링크로 오는지 확인합니다.
+function doGet() {
+  return reply({ ok: true, version: VERSION, app: "clip-notifier-drive" });
+}
 
-**연결 해제**를 누르면 로그인 토큰을 Google에서 취소하고 Pi에서 지웁니다. 이미 올린 파일은 드라이브에 그대로 남습니다.
+function getFolder(name) {
+  const found = DriveApp.getFoldersByName(name);
+  return found.hasNext() ? found.next() : DriveApp.createFolder(name);
+}
+
+function reply(obj) {
+  return ContentService.createTextOutput(JSON.stringify(obj))
+    .setMimeType(ContentService.MimeType.JSON);
+}
+```
+
+3. 오른쪽 위 **배포 → 새 배포**를 누르고, 유형 선택(톱니바퀴)에서 **웹 앱**을 고릅니다.
+   - **다음 사용자 인증 정보로 실행:** 나
+   - **액세스 권한이 있는 사용자:** 모든 사용자
+4. **배포**를 누르면 권한 승인 창이 뜹니다. 내 계정을 고르고 허용합니다.
+   - "Google에서 확인하지 않은 앱" 경고가 나오면 **고급 → (프로젝트 이름)(으)로 이동(안전하지 않음)**을 누릅니다. 내가 직접 만든 스크립트라서 나오는 경고입니다.
+   - 이 스크립트는 드라이브에 폴더와 파일을 만들기 위해 드라이브 접근 권한을 요청합니다. 위 코드는 받은 파일을 지정한 폴더에 저장하고 링크를 돌려주는 일만 합니다.
+5. 배포가 끝나면 나오는 **웹 앱 URL**(`https://script.google.com/macros/s/…/exec`)을 복사합니다.
+
+### 2. clip-notifier에 연결
+
+1. 웹 설정 "구글 드라이브" 칸의 **구글 드라이브 웹 앱 주소**에 복사한 URL을 붙여 넣습니다.
+2. **업로드 테스트**를 누릅니다. 설정이 저장되고, 작은 텍스트 파일을 올려 그 링크를 보여 줍니다. 링크가 내 드라이브의 `SentryUSB` 폴더 안 파일로 열리면 성공입니다.
+3. **구글 드라이브에 업로드**를 켜고 저장합니다. 그다음 SentryClips나 SavedClips 테스트 버튼으로 실제 영상이 드라이브 링크로 오는지 확인합니다.
+
+### 스크립트를 바꿨을 때
+
+- **다시 배포해야 반영됩니다:** Apps Script 코드를 고치면 **배포 → 배포 관리 → (연필 아이콘) → 버전: 새 버전 → 배포**로 다시 배포해야 반영됩니다. 이렇게 하면 주소는 그대로입니다.
+- **오래된 스크립트 알림:** clip-notifier가 더 새로운 스크립트를 기대하면, 웹 페이지 상태에 "웹 앱 스크립트가 오래됐습니다"라고 표시합니다. 그때는 위 코드로 바꾸고 다시 배포하세요.
 
 ## 설치 (Sentry-USB-Rusty 설치 후)
 
@@ -213,6 +274,7 @@ sudo bash /tmp/install.sh uninstall
 | SentryClips 영상 구성 | 4분할 | 4분할 / 전면만 / 4분할 + 전면 |
 | SavedClips 영상 구성 | 전면만 | 4분할 / 전면만 / 4분할 + 전면 |
 | 구글 드라이브에 업로드 | 끔 | 켜면 첨부 대신 내 드라이브에 올리고 링크만 알림 |
+| 구글 드라이브 웹 앱 주소 | 비어 있음 | 내 Apps Script 웹 앱 주소(…/exec). 끝부분만 표시 |
 | 구글 드라이브 업로드 폴더 | SentryUSB | |
 | 링크가 있는 사람 누구나 보기 | 끔 | 켜면 링크만으로 영상이 공개됨 |
 | 전원 부족 알림 | 켬 | |
