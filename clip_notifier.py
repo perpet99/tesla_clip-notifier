@@ -841,7 +841,7 @@ def iris_send_files(settings, text, files):
 # URL works like a password (anyone holding it can upload), so it is kept
 # root-only and never shown back on the page.
 
-GDRIVE_SCRIPT_VERSION = 3            # VERSION in gdrive-webapp.gs
+GDRIVE_SCRIPT_VERSION = 4            # VERSION in gdrive-webapp.gs
 GDRIVE_MAX_FILE = 35 * 1024 * 1024   # web app requests top out near 50 MB of base64
 _gdrive_lock = threading.Lock()
 _gdrive_last = {}                    # last call result, shown on the web page
@@ -898,6 +898,27 @@ def _storage(reply):
     return {k: reply[k] for k in ("storage_free", "storage_limit") if reply.get(k) is not None}
 
 
+def _cleanup_fields(s):
+    return {"folder": (s.get("gdrive_folder") or "SentryUSB").strip(),
+            "keepDays": float(s.get("gdrive_keep_days") or 0),
+            "minFreeBytes": int(float(s.get("gdrive_min_free_gb") or 0) * 1024 ** 3)}
+
+
+def gdrive_selftest(s):
+    """Script v4+: delete a scratch file the way the cleanup does, confirm
+    it is gone, and preview what the cleanup would delete now."""
+    payload = dict(_cleanup_fields(s), action="test")
+    _, reply = _webapp_call(s.get("gdrive_webapp_url"), payload, 120)
+    if not reply.get("ok"):
+        raise SendError("삭제 테스트 오류: %s" % reply.get("error"))
+    log("google drive delete test: %s/%s%s; cleanup would delete %s file(s)%s"
+        % (reply.get("delete_method"), reply.get("delete_state"),
+           " (%s)" % reply["delete_error"] if reply.get("delete_error") else "",
+           reply.get("plan_count") or 0,
+           " (%s)" % human_size(reply["plan_bytes"]) if reply.get("plan_bytes") else ""))
+    return reply
+
+
 def gdrive_ping(s):
     """Check the web app answers; returns its script version."""
     try:
@@ -924,10 +945,8 @@ def gdrive_upload(s, path, name, ctype):
         body, reply = _webapp_call(
             s.get("gdrive_webapp_url"),
             {"action": "upload", "name": name, "mimeType": ctype, "data": data,
-             "folder": (s.get("gdrive_folder") or "SentryUSB").strip(),
              "share": bool(s.get("gdrive_share")),
-             "keepDays": float(s.get("gdrive_keep_days") or 0),
-             "minFreeBytes": int(float(s.get("gdrive_min_free_gb") or 0) * 1024 ** 3)}, 600)
+             **_cleanup_fields(s)}, 600)
     except SendError as exc:
         _remember(False, error=str(exc))
         raise
@@ -937,7 +956,7 @@ def gdrive_upload(s, path, name, ctype):
     record_upload(len(body) + REQUEST_OVERHEAD, 1, drive=True)
     if reply.get("deleted"):
         log("google drive: deleted %d old file(s) (%s freed, %s) in %s; free now %s"
-            % (reply["deleted"], human_size(reply.get("freed") or 0),
+            % (reply["deleted"], human_size(reply["freed"]) if reply.get("freed") else "nothing",
                {"space": "남은 용량 부족", "age": "보관 기간 지남"}.get(reply.get("reason"), "?"),
                reply.get("folder"), _gb(reply.get("storage_free"))))
     if reply.get("delete_failed") or reply.get("cleanup_error"):
@@ -2630,6 +2649,18 @@ function gdRender(g){
   if(g.script_outdated)t+=` · <span class="bad">웹 앱 스크립트가 오래됐습니다 (v${esc(l.version)} → v${g.expected_version}). <a href="https://github.com/perpet99/tesla_clip-notifier/blob/main/GDRIVE_SETUP.md" target="_blank" rel="noopener">설정 방법</a>의 최신 코드로 바꾸고 다시 배포하세요</span>`;
   $("gdstat").innerHTML=t;
 }
+function gdDeleteText(x){
+  if(!x)return "";
+  if(x.error)return `<br><span class="bad">삭제 테스트 실패: ${esc(x.error)}</span>`;
+  let t;
+  if(x.delete_method==="deleted"&&x.delete_state==="gone")t='<br><span class="ok">삭제 확인: 테스트 파일을 휴지통을 거치지 않고 완전히 지웠습니다</span>';
+  else if(x.delete_method==="trashed")t=`<br><span class="bad">완전 삭제가 안 되어 휴지통으로만 옮겼습니다 (휴지통도 용량을 차지함). Apps Script에서 setup 함수를 실행해 권한을 승인한 뒤 새 버전으로 다시 배포하세요${x.delete_error?" · "+esc(x.delete_error):""}</span>`;
+  else t=`<br><span class="bad">삭제 실패 (${esc(x.delete_method||"")}/${esc(x.delete_state||"")})${x.delete_error?": "+esc(x.delete_error):""}</span>`;
+  const why={space:"남은 용량 부족",age:"보관 기간 지남"}[x.plan_reason]||"";
+  t+=x.plan_count?`<br>지금 업로드하면 오래된 파일 ${x.plan_count}개(${hsize(x.plan_bytes||0)})를 지웁니다 · ${why}`:"<br>지금은 정리할 파일이 없습니다";
+  if(x.storage_free!=null)t+=` · 남은 용량 ${(x.storage_free/1073741824).toFixed(1)}GB`;
+  return t;
+}
 async function saveForGd(){
   const [ok,d]=await post("api/settings",collect());
   if(!ok){gdmsg("설정 저장 실패: "+(d.error||""),false);return false}
@@ -2637,9 +2668,9 @@ async function saveForGd(){
 }
 $("gdtest").addEventListener("click",async()=>{
   gdmsg("설정 저장 중…",true);if(!await saveForGd())return;
-  gdmsg("웹 앱 확인 후 작은 테스트 파일을 올리는 중…",true);
+  gdmsg("웹 앱 확인 후 작은 테스트 파일을 올리고, 파일 삭제가 되는지 확인하는 중…",true);
   const [ok,d]=await post("api/gdrive/test");
-  if(d.ok)gdmsg(`업로드 성공: <a href="${esc(d.url)}" target="_blank" rel="noopener">${esc(d.url)}</a>`+(d.outdated?' <span class="bad">(웹 앱 스크립트를 최신 코드로 다시 배포하세요)</span>':""),true,true);
+  if(d.ok)gdmsg(`업로드 성공: <a href="${esc(d.url)}" target="_blank" rel="noopener">${esc(d.url)}</a>`+(d.outdated?' <span class="bad">(웹 앱 스크립트를 최신 코드로 다시 배포하세요'+(d.version<4?" — 삭제 확인은 v4부터":"")+')</span>':"")+gdDeleteText(d.delete),true,true);
   else gdmsg("업로드 실패: "+(d.error||""),false);
   refresh();
 });
@@ -2953,8 +2984,14 @@ def start_web(shared, bind, port):
                     version = gdrive_ping(s)
                     url = gdrive_upload(s, tmp, "clip-notifier-test-%s.txt"
                                         % time.strftime("%Y%m%d-%H%M%S"), "text/plain")
-                    self._send(200, {"ok": True, "url": url, "version": version,
-                                     "outdated": (version or 0) < GDRIVE_SCRIPT_VERSION})
+                    res = {"ok": True, "url": url, "version": version,
+                           "outdated": (version or 0) < GDRIVE_SCRIPT_VERSION}
+                    if (version or 0) >= 4:
+                        try:
+                            res["delete"] = gdrive_selftest(s)
+                        except SendError as exc:
+                            res["delete"] = {"error": str(exc)}
+                    self._send(200, res)
                 except SendError as exc:
                     self._send(200, {"ok": False, "error": str(exc)})
                 finally:

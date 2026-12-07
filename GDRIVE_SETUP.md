@@ -44,17 +44,28 @@ clip-notifier가 이벤트 영상·사진을 카카오톡에 첨부하는 대신
  *  - keepDays: delete files older than this.
  * Either is off at 0. Files are deleted for good, not moved to the trash,
  * because trashed files still use your storage. Keep nothing else in it.
+ *
+ * action "test" (the settings page's upload test) checks deleting works:
+ * it creates a small file, deletes it the same way and confirms it is gone,
+ * and reports what the cleanup would delete now without deleting anything.
  */
-const VERSION = 3;
+const VERSION = 4;
 const DEFAULT_FOLDER = "SentryUSB";
 const MAX_DELETE = 100;            // per upload, so one request stays short
 const API = "https://www.googleapis.com/drive/v3/files";
+let lastDeleteError = "";
 
 function doPost(e) {
   try {
     const req = JSON.parse(e.postData.contents);
     if (req.action === "ping") {
       return reply(Object.assign({ ok: true, version: VERSION }, storage()));
+    }
+    if (req.action === "test") {
+      return reply(Object.assign({ ok: true, version: VERSION },
+                                 selfTest(getFolder(req.folder || DEFAULT_FOLDER),
+                                          Number(req.keepDays) || 0, Number(req.minFreeBytes) || 0),
+                                 storage()));
     }
     if (req.action !== "upload" || !req.name || !req.data) {
       return reply({ ok: false, version: VERSION, error: "bad request" });
@@ -106,7 +117,31 @@ function storage() {
            storage_free: limit > 0 ? Math.max(0, limit - used) : null };
 }
 
-function cleanup(folder, keepDays, minFree, incoming) {
+// Create a file, delete it like the cleanup does and check it is gone;
+// then a dry run of the cleanup with the current settings.
+function selfTest(folder, keepDays, minFree) {
+  const token = ScriptApp.getOAuthToken();
+  const file = folder.createFile(Utilities.newBlob("clip-notifier delete test", "text/plain",
+                                                   "clip-notifier-delete-test.txt"));
+  const id = file.getId();
+  lastDeleteError = "";
+  const how = remove(id, token);
+  let state = "exists";
+  try {
+    if (DriveApp.getFileById(id).isTrashed()) {
+      state = "trashed";
+    }
+  } catch (err) {
+    state = "gone";                // permanently deleted: no longer found
+  }
+  const plan = cleanup(folder, keepDays, minFree, 0, true);
+  return { delete_method: how, delete_state: state, delete_error: lastDeleteError,
+           plan_count: plan.deleted, plan_bytes: plan.freed, plan_reason: plan.reason || "",
+           plan_error: plan.error || "" };
+}
+
+// dryRun: count what would go (as if deleted for good) without deleting.
+function cleanup(folder, keepDays, minFree, incoming, dryRun) {
   const out = { deleted: 0, failed: 0, freed: 0 };
   const cutoff = keepDays > 0 ? Date.now() - keepDays * 86400000 : 0;
   let short = 0;                   // bytes still to free for minFree
@@ -125,19 +160,24 @@ function cleanup(folder, keepDays, minFree, incoming) {
       break;
     }
     const tooOld = cutoff && f.created < cutoff;
-    if (!tooOld && out.freed >= short) {
+    if (!tooOld && (out.freed >= short || out.noSpace)) {
       break;                       // oldest first: nothing later is older
     }
-    const how = remove(f.id, token);
+    const how = dryRun ? "deleted" : remove(f.id, token);
     if (how) {
       out.deleted++;
       if (how === "deleted") {
-        out.freed += f.size;       // the trash still counts against storage
+        out.freed += f.size;
+      } else if (!tooOld) {
+        out.noSpace = true;        // trashing frees nothing: stop deleting for space
       }
       out.reason = out.reason || (tooOld ? "age" : "space");
     } else {
       out.failed++;
     }
+  }
+  if (out.noSpace && !dryRun) {
+    out.error = "permanent delete failed, moved to trash instead: " + lastDeleteError;
   }
   return out;
 }
@@ -146,14 +186,18 @@ function cleanup(folder, keepDays, minFree, incoming) {
 // that is not available.
 function oldestFirst(folder, token) {
   const q = "'" + folder.getId() + "' in parents and trashed = false";
-  const res = UrlFetchApp.fetch(API + "?orderBy=createdTime&pageSize=" + MAX_DELETE +
-                                "&fields=files(id,size,createdTime)&q=" + encodeURIComponent(q),
-                                { muteHttpExceptions: true,
-                                  headers: { Authorization: "Bearer " + token } });
-  if (res.getResponseCode() === 200) {
-    return (JSON.parse(res.getContentText()).files || []).map(function (f) {
-      return { id: f.id, size: Number(f.size) || 0, created: Date.parse(f.createdTime) };
-    });
+  try {
+    const res = UrlFetchApp.fetch(API + "?orderBy=createdTime&pageSize=" + MAX_DELETE +
+                                  "&fields=files(id,size,createdTime)&q=" + encodeURIComponent(q),
+                                  { muteHttpExceptions: true,
+                                    headers: { Authorization: "Bearer " + token } });
+    if (res.getResponseCode() === 200) {
+      return (JSON.parse(res.getContentText()).files || []).map(function (f) {
+        return { id: f.id, size: Number(f.size) || 0, created: Date.parse(f.createdTime) };
+      });
+    }
+  } catch (err) {
+    // not approved yet (run setup): fall back to DriveApp
   }
   const list = [];
   const files = folder.getFiles();
@@ -164,17 +208,25 @@ function oldestFirst(folder, token) {
   return list.sort(function (a, b) { return a.created - b.created; });
 }
 
+// "deleted" (for good), "trashed" (fallback) or "" (failed); the reason a
+// permanent delete did not work is kept in lastDeleteError.
 function remove(id, token) {
-  const res = UrlFetchApp.fetch(API + "/" + id,
-                                { method: "delete", muteHttpExceptions: true,
-                                  headers: { Authorization: "Bearer " + token } });
-  if (res.getResponseCode() === 204) {
-    return "deleted";
+  try {
+    const res = UrlFetchApp.fetch(API + "/" + id,
+                                  { method: "delete", muteHttpExceptions: true,
+                                    headers: { Authorization: "Bearer " + token } });
+    if (res.getResponseCode() === 204) {
+      return "deleted";
+    }
+    lastDeleteError = "HTTP " + res.getResponseCode() + " " + res.getContentText().slice(0, 300);
+  } catch (err) {
+    lastDeleteError = String(err);
   }
   try {                            // at least move it out of the folder
     DriveApp.getFileById(id).setTrashed(true);
     return "trashed";
   } catch (err) {
+    lastDeleteError += " / trash: " + err;
     return "";
   }
 }
@@ -204,7 +256,12 @@ function reply(obj) {
 ## 2. clip-notifier에 연결
 
 1. 웹 설정 "구글 드라이브" 칸의 **구글 드라이브 웹 앱 주소**에 복사한 URL을 붙여 넣습니다.
-2. **업로드 테스트**를 누릅니다. 설정이 저장되고, 작은 텍스트 파일을 올려 그 링크를 보여 줍니다. 링크가 내 드라이브의 `SentryUSB` 폴더 안 파일로 열리면 성공입니다.
+2. **업로드 테스트**를 누릅니다. 설정을 저장한 뒤 아래를 차례로 확인합니다.
+   - **업로드:** 작은 텍스트 파일을 올려 링크를 보여 줍니다. 링크가 내 드라이브의 `SentryUSB` 폴더 안 파일로 열리면 성공입니다.
+   - **삭제:** 테스트 파일을 하나 더 만들어 정리할 때와 같은 방법으로 지우고, 정말 사라졌는지 확인합니다.
+     - "완전히 지웠습니다"가 나오면 정상입니다.
+     - "휴지통으로만 옮겼습니다"가 나오면 권한 승인이 안 된 것입니다. Apps Script에서 **setup** 함수를 실행해 승인한 뒤, 새 버전으로 다시 배포하세요.
+   - **정리 미리보기:** 지금 설정이라면 오래된 파일을 몇 개 지울지와 남은 용량을 보여 줍니다. 실제로 지우지는 않습니다.
 3. **구글 드라이브에 업로드**를 켜고 저장합니다. 그다음 SentryClips나 SavedClips 테스트 버튼으로 실제 영상이 드라이브 링크로 오는지 확인합니다.
 
 ## 스크립트를 바꿨을 때
