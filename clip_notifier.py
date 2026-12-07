@@ -604,6 +604,7 @@ SETTINGS_SPEC = {
     "gdrive_webapp_url": ("text", 500, None),
     "gdrive_folder":   ("text", 100, None),
     "gdrive_share":    ("bool", None, None),
+    "gdrive_keep_days": ("num", 0, 365),
     "layout_sentry":   ("enum", ("grid", "front", "both"), None),
     "layout_saved":    ("enum", ("grid", "front", "both"), None),
     "power_check":     ("bool", None, None),
@@ -647,6 +648,7 @@ def default_settings():
         "gdrive_webapp_url": "",    # the user's own Apps Script web app (…/exec)
         "gdrive_folder": "SentryUSB",
         "gdrive_share": False,     # anyone with the link may view
+        "gdrive_keep_days": 7.0,   # web app deletes older files in the folder; 0 = keep
         "power_check": True,
         "power_interval": 5.0,     # seconds between checks
         "power_cooldown": 10.0,    # minutes without undervoltage before "recovered"
@@ -835,7 +837,7 @@ def iris_send_files(settings, text, files):
 # URL works like a password (anyone holding it can upload), so it is kept
 # root-only and never shown back on the page.
 
-GDRIVE_SCRIPT_VERSION = 1            # VERSION in gdrive-webapp.gs
+GDRIVE_SCRIPT_VERSION = 2            # VERSION in gdrive-webapp.gs
 GDRIVE_MAX_FILE = 35 * 1024 * 1024   # web app requests top out near 50 MB of base64
 _gdrive_lock = threading.Lock()
 _gdrive_last = {}                    # last call result, shown on the web page
@@ -911,7 +913,8 @@ def gdrive_upload(s, path, name, ctype):
             s.get("gdrive_webapp_url"),
             {"action": "upload", "name": name, "mimeType": ctype, "data": data,
              "folder": (s.get("gdrive_folder") or "SentryUSB").strip(),
-             "share": bool(s.get("gdrive_share"))}, 600)
+             "share": bool(s.get("gdrive_share")),
+             "keepDays": float(s.get("gdrive_keep_days") or 0)}, 600)
     except SendError as exc:
         _remember(False, error=str(exc))
         raise
@@ -919,7 +922,14 @@ def gdrive_upload(s, path, name, ctype):
         _remember(False, error=str(reply.get("error")))
         raise SendError("구글 드라이브 저장 실패: %s" % reply.get("error"))
     record_upload(len(body) + REQUEST_OVERHEAD, 1, drive=True)
-    _remember(True, version=reply.get("version"), folder=reply.get("folder"))
+    if reply.get("deleted"):
+        log("google drive: deleted %d file(s) older than %g day(s) in %s"
+            % (reply["deleted"], s.get("gdrive_keep_days") or 0, reply.get("folder")))
+    if reply.get("delete_failed") or reply.get("cleanup_error"):
+        log("google drive cleanup problem: %s failed, %s"
+            % (reply.get("delete_failed"), reply.get("cleanup_error")))
+    _remember(True, version=reply.get("version"), folder=reply.get("folder"),
+              cleanup_error=reply.get("cleanup_error"))
     return reply["url"]
 
 
@@ -2456,6 +2466,7 @@ h3.sub{font-size:14px;margin:14px 0 2px;padding-top:10px;border-top:1px solid va
 <div class="row"><label for="gdrive_enabled">구글 드라이브에 업로드<span class="hint">켜면 영상·사진을 카카오톡에 첨부하지 않고 내 구글 드라이브에 올린 뒤, 알림에는 링크만 보냅니다. 업로드에 실패하면 첨부 대신 실패 이유를 알립니다</span></label><input type="checkbox" id="gdrive_enabled"></div>
 <div class="row stack"><label for="gdrive_webapp_url">구글 드라이브 웹 앱 주소<span class="hint"><a href="https://github.com/perpet99/tesla_clip-notifier/blob/main/GDRIVE_SETUP.md" target="_blank" rel="noopener">설정 방법</a>대로 내 Apps Script 프로젝트에 코드를 붙여 넣고 웹 앱으로 배포한 주소(https://script.google.com/…/exec). 비밀번호처럼 다루세요 — 저장 후에는 끝부분만 표시하고, 비워 두면 저장된 주소를 그대로 씁니다</span></label><input type="text" class="wide" id="gdrive_webapp_url" maxlength="500" autocomplete="off" spellcheck="false"></div>
 <div class="row"><label for="gdrive_folder">업로드 폴더<span class="hint">내 드라이브에 이 이름의 폴더를 만들어 올립니다</span></label><input type="text" id="gdrive_folder" maxlength="100"></div>
+<div class="row"><label for="gdrive_keep_days">보관 기간 (일)<span class="hint">업로드할 때 업로드 폴더에서 이보다 오래된 파일을 휴지통을 거치지 않고 완전히 지웁니다 (휴지통도 용량을 차지하므로). 0이면 지우지 않음, 0–365. 이 폴더에는 다른 파일을 두지 마세요</span></label><input type="number" id="gdrive_keep_days" min="0" max="365" step="1"></div>
 <div class="row"><label for="gdrive_share">링크가 있는 사람 누구나 보기<span class="hint">끄면(기본) 내 구글 계정으로 로그인해야 열립니다. 켜면 단톡방의 누구나 열 수 있지만, 영상이 링크만으로 공개됩니다</span></label><input type="checkbox" id="gdrive_share"></div>
 <div class="row"><label>상태<span class="hint" id="gdstat">확인 중…</span></label><span></span></div>
 <div class="actions"><button type="button" id="gdtest">업로드 테스트</button></div>
@@ -2510,7 +2521,7 @@ h3.sub{font-size:14px;margin:14px 0 2px;padding-top:10px;border-top:1px solid va
 </main><script>
 const $=id=>document.getElementById(id);
 const LABEL={front:"전면",back:"후면",left_repeater:"좌측",right_repeater:"우측",left_pillar:"좌측 필러",right_pillar:"우측 필러"};
-const bools=["gdrive_enabled","gdrive_share","enabled","notify_sentry","notify_saved","encrypt_notify","iris_verify_tls","progress","power_check","net_notify","metrics_enabled"],nums=["poll","quiet","max_wait","video_seconds","max_upload_mb","file_wait","power_interval","power_cooldown","net_interval","metrics_interval","metrics_keep_days"],texts=["title","iris_url","gdrive_folder"],sels=["attach","size_sentry","size_saved","ffmpeg_cpu","layout_sentry","layout_saved"];
+const bools=["gdrive_enabled","gdrive_share","enabled","notify_sentry","notify_saved","encrypt_notify","iris_verify_tls","progress","power_check","net_notify","metrics_enabled"],nums=["poll","quiet","max_wait","video_seconds","max_upload_mb","file_wait","power_interval","power_cooldown","net_interval","metrics_interval","metrics_keep_days","gdrive_keep_days"],texts=["title","iris_url","gdrive_folder"],sels=["attach","size_sentry","size_saved","ffmpeg_cpu","layout_sentry","layout_saved"];
 let loaded=false;
 const fmt=t=>t?new Date(t*1000).toLocaleString():"–";
 function say(text,ok){const m=$("msg");m.textContent=text;m.className=ok?"ok":"bad"}
@@ -2597,7 +2608,7 @@ function gdRender(g){
   if(!g)return;
   let t=g.url_set?'<span class="ok">웹 앱 주소 설정됨</span>':'<span class="bad">웹 앱 주소 없음</span>';
   const l=g.last;
-  if(l)t+=" · 마지막 "+fmt(l.time)+" "+(l.ok?'<span class="ok">성공</span>'+(l.folder?" (폴더 "+esc(l.folder)+")":""):'<span class="bad">실패: '+esc(l.error||"")+'</span>');
+  if(l)t+=" · 마지막 "+fmt(l.time)+" "+(l.ok?'<span class="ok">성공</span>'+(l.folder?" (폴더 "+esc(l.folder)+")":"")+(l.cleanup_error?' <span class="bad">· 오래된 파일 정리 실패: '+esc(l.cleanup_error)+' — 편집기에서 setup 함수를 한 번 실행해 권한을 승인하세요</span>':""):'<span class="bad">실패: '+esc(l.error||"")+'</span>');
   if(g.script_outdated)t+=` · <span class="bad">웹 앱 스크립트가 오래됐습니다 (v${esc(l.version)} → v${g.expected_version}). <a href="https://github.com/perpet99/tesla_clip-notifier/blob/main/GDRIVE_SETUP.md" target="_blank" rel="noopener">설정 방법</a>의 최신 코드로 바꾸고 다시 배포하세요</span>`;
   $("gdstat").innerHTML=t;
 }

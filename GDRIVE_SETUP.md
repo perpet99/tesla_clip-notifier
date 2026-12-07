@@ -7,6 +7,7 @@ clip-notifier가 이벤트 영상·사진을 카카오톡에 첨부하는 대신
 업로드는 각자 자기 구글 계정에 만든 작은 **Apps Script 웹 앱**이 맡습니다. 웹 앱은 만든 사람의 계정으로 실행되므로, 파일은 각자의 드라이브에 저장됩니다. clip-notifier에는 그 웹 앱 주소 하나만 넣으면 됩니다. Google Cloud 프로젝트나 OAuth 설정은 필요 없습니다.
 
 - **업로드 위치:** 내 드라이브의 `SentryUSB` 폴더입니다(웹 설정에서 이름 변경 가능). 같은 이름의 폴더가 없으면 새로 만들고, 있으면 그 폴더를 씁니다. 파일 이름은 `SentryClips_2026-12-01_23-24-40-4cam.mp4`처럼 붙습니다.
+- **오래된 파일 자동 정리:** 업로드할 때마다 업로드 폴더에서 **7일**(웹 설정 "보관 기간", 0이면 지우지 않음)이 지난 파일을 지웁니다. 휴지통에 있는 파일도 용량을 차지하므로 휴지통을 거치지 않고 **바로 완전히 삭제**합니다. 이 폴더에는 다른 파일을 두지 마세요. 지운 파일은 서비스 로그에 남습니다.
 - **업로드 실패 시:** 카카오톡 첨부로 대신 보내지 않고, 실패 이유만 알립니다.
 - **공유 범위:** 기본은 비공개라서 내 구글 계정으로 로그인해야 링크가 열립니다. "링크가 있는 사람 누구나 보기"를 켜면 단톡방의 다른 사람도 열 수 있지만, 영상이 링크만으로 공개됩니다.
 - **파일 크기:** 파일 하나당 35MB까지입니다. 웹 앱 요청 한도가 약 50MB이고, 파일을 글자(base64)로 바꿔 보내면 크기가 약 1/3 늘기 때문입니다. "작게"·"보통" 영상은 2~10MB라 충분합니다.
@@ -31,9 +32,14 @@ clip-notifier가 이벤트 영상·사진을 카카오톡에 첨부하는 대신
  * file per request (base64 JSON); this saves it in the folder it names and
  * returns the file link. Keep the web app URL private: anyone who has it
  * can upload into that folder. To change it, create a new deployment.
+ *
+ * Before each upload, files in that folder older than keepDays (sent by
+ * clip-notifier, 0 = keep all) are deleted for good, not moved to the trash,
+ * because trashed files still use your storage. Keep nothing else in it.
  */
-const VERSION = 1;
+const VERSION = 2;
 const DEFAULT_FOLDER = "SentryUSB";
+const MAX_DELETE = 100;            // per upload, so one request stays short
 
 function doPost(e) {
   try {
@@ -45,6 +51,13 @@ function doPost(e) {
       return reply({ ok: false, version: VERSION, error: "bad request" });
     }
     const folder = getFolder(req.folder || DEFAULT_FOLDER);
+    // Clean up first, so a full Drive gets room for this file.
+    let cleaned = { deleted: 0, failed: 0 };
+    try {
+      cleaned = cleanup(folder, Number(req.keepDays) || 0);
+    } catch (err) {
+      cleaned.error = String(err);
+    }
     const blob = Utilities.newBlob(Utilities.base64Decode(req.data),
                                    req.mimeType || "application/octet-stream", req.name);
     const file = folder.createFile(blob);
@@ -52,7 +65,9 @@ function doPost(e) {
       file.setSharing(DriveApp.Access.ANYONE_WITH_LINK, DriveApp.Permission.VIEW);
     }
     return reply({ ok: true, version: VERSION, id: file.getId(), url: file.getUrl(),
-                   name: file.getName(), size: file.getSize(), folder: folder.getName() });
+                   name: file.getName(), size: file.getSize(), folder: folder.getName(),
+                   deleted: cleaned.deleted, delete_failed: cleaned.failed,
+                   cleanup_error: cleaned.error });
   } catch (err) {
     return reply({ ok: false, version: VERSION, error: String(err) });
   }
@@ -60,6 +75,45 @@ function doPost(e) {
 
 function doGet() {
   return reply({ ok: true, version: VERSION, app: "clip-notifier-drive" });
+}
+
+// Run this once from the editor after pasting a new version, to approve
+// any new permission (deleting old files needs "connect to an external
+// service" for the Drive API call).
+function setup() {
+  getFolder(DEFAULT_FOLDER);
+  UrlFetchApp.fetch("https://www.googleapis.com/drive/v3/about?fields=user",
+                    { headers: { Authorization: "Bearer " + ScriptApp.getOAuthToken() } });
+}
+
+function cleanup(folder, keepDays) {
+  const out = { deleted: 0, failed: 0 };
+  if (!(keepDays > 0)) {
+    return out;
+  }
+  const cutoff = Date.now() - keepDays * 86400000;
+  const token = ScriptApp.getOAuthToken();
+  const files = folder.getFiles();
+  while (files.hasNext() && out.deleted + out.failed < MAX_DELETE) {
+    const f = files.next();
+    if (f.getDateCreated().getTime() >= cutoff) {
+      continue;
+    }
+    const res = UrlFetchApp.fetch("https://www.googleapis.com/drive/v3/files/" + f.getId(),
+                                  { method: "delete", muteHttpExceptions: true,
+                                    headers: { Authorization: "Bearer " + token } });
+    if (res.getResponseCode() === 204) {
+      out.deleted++;
+      continue;
+    }
+    try {                          // at least move it out of the folder
+      f.setTrashed(true);
+      out.deleted++;
+    } catch (err) {
+      out.failed++;
+    }
+  }
+  return out;
 }
 
 function getFolder(name) {
@@ -78,7 +132,10 @@ function reply(obj) {
    - **액세스 권한이 있는 사용자:** 모든 사용자
 4. **배포**를 누르면 권한 승인 창이 뜹니다. 내 계정을 고르고 허용합니다.
    - "Google에서 확인하지 않은 앱" 경고가 나오면 **고급 → (프로젝트 이름)(으)로 이동(안전하지 않음)**을 누릅니다. 내가 직접 만든 스크립트라서 나오는 경고입니다.
-   - 이 스크립트는 드라이브에 폴더와 파일을 만들기 위해 드라이브 접근 권한을 요청합니다. 위 코드는 받은 파일을 지정한 폴더에 저장하고 링크를 돌려주는 일만 합니다.
+   - 이 스크립트가 요청하는 권한은 두 가지입니다.
+     - **드라이브 접근:** 폴더와 파일을 만듭니다.
+     - **외부 서비스 연결:** 드라이브 API로 오래된 파일을 완전히 삭제합니다.
+   - 위 코드는 받은 파일을 지정한 폴더에 저장하고, 그 폴더의 오래된 파일을 지우는 일만 합니다.
 5. 배포가 끝나면 나오는 **웹 앱 URL**(`https://script.google.com/macros/s/…/exec`)을 복사합니다.
 
 ## 2. clip-notifier에 연결
@@ -89,5 +146,8 @@ function reply(obj) {
 
 ## 스크립트를 바꿨을 때
 
-- **다시 배포해야 반영됩니다:** Apps Script 코드를 고치면 **배포 → 배포 관리 → (연필 아이콘) → 버전: 새 버전 → 배포**로 다시 배포해야 반영됩니다. 이렇게 하면 주소는 그대로입니다.
+- **다시 배포해야 반영됩니다:** 코드를 바꾸면 아래 순서로 다시 배포합니다. 주소는 그대로 유지됩니다.
+  1. `Code.gs`를 새 코드로 바꾸고 저장합니다.
+  2. 위쪽 함수 선택에서 **setup**을 고르고 **실행**을 누릅니다. 새 권한(외부 서비스 연결)을 승인하는 창이 뜨면 허용합니다. 이 단계를 건너뛰면 업로드는 되지만 오래된 파일이 지워지지 않습니다.
+  3. **배포 → 배포 관리 → (연필 아이콘) → 버전: 새 버전 → 배포**를 누릅니다.
 - **오래된 스크립트 알림:** clip-notifier가 더 새로운 스크립트를 기대하면, 웹 페이지 상태에 "웹 앱 스크립트가 오래됐습니다"라고 표시합니다. 그때는 위 코드로 바꾸고 다시 배포하세요.
