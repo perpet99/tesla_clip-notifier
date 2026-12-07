@@ -1357,6 +1357,20 @@ class Shared:
         self.wake.set()
         return new
 
+    # Connection details survive a reset, so it does not cut the notifier off.
+    RESET_KEEP = ("iris_url", "iris_verify_tls", "gdrive_webapp_url")
+
+    def reset_settings(self):
+        with self.lock:
+            new = default_settings()
+            for k in self.RESET_KEEP:
+                new[k] = self.settings[k]
+            _write_private_json(self.settings_path, new)
+            self.settings = new
+        log("settings reset to defaults (kept %s)" % ", ".join(self.RESET_KEEP))
+        self.wake.set()
+        return new
+
     def add_history(self, message, ok, detail=""):
         with self.lock:
             self.history.insert(0, {"time": time.time(), "message": message,
@@ -2541,7 +2555,7 @@ h3.sub{font-size:14px;margin:14px 0 2px;padding-top:10px;border-top:1px solid va
 <div class="row"><label>로그 페이지<span class="hint">온도·전압 그래프와 서비스 로그</span></label><a href="logs">그래프와 로그 보기 →</a></div>
 </section>
 <div class="card">
-<div class="actions"><button type="button" id="test">텍스트 테스트</button><button class="primary" type="submit">저장</button></div>
+<div class="actions"><button type="button" id="reset" style="margin-right:auto">기본값으로 되돌리기</button><button type="button" id="test">텍스트 테스트</button><button class="primary" type="submit">저장</button></div>
 <div id="msg"></div>
 </div>
 </form>
@@ -2679,6 +2693,12 @@ async function saveForTest(){
   if(!ok)say("설정 저장 실패로 테스트하지 않았습니다: "+(d.error||""),false);
   return ok;
 }
+$("reset").addEventListener("click",async()=>{
+  if(!confirm("모든 설정을 기본값으로 되돌릴까요?\n\nIris 웹훅 주소, 인증서 검증, 구글 드라이브 웹 앱 주소는 그대로 둡니다.\n저장하지 않은 화면의 변경 내용도 사라집니다."))return;
+  const [ok,d]=await post("api/settings/reset");
+  if(ok)load(d);
+  say(ok?"기본값으로 되돌렸습니다. 바로 적용됩니다.":"되돌리기 실패: "+(d.error||""),ok);refresh();
+});
 $("test").addEventListener("click",async()=>{
   say("설정 저장 중…",true);if(!await saveForTest())return;
   say("저장했습니다. 보내는 중…",true);const [ok,d]=await post("api/test");
@@ -2949,6 +2969,8 @@ def start_web(shared, bind, port):
                     self._send(200, {"settings": public_settings(new)})
                 except ValueError as exc:
                     self._send(400, {"error": str(exc)})
+            elif path == "/api/settings/reset":
+                self._send(200, {"settings": public_settings(shared.reset_settings())})
             elif path == "/api/test":
                 s = shared.get_settings()
                 text = title_prefix(s) + "clip-notifier 테스트 메시지"
