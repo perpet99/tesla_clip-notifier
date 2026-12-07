@@ -7,7 +7,12 @@ clip-notifier가 이벤트 영상·사진을 카카오톡에 첨부하는 대신
 업로드는 각자 자기 구글 계정에 만든 작은 **Apps Script 웹 앱**이 맡습니다. 웹 앱은 만든 사람의 계정으로 실행되므로, 파일은 각자의 드라이브에 저장됩니다. clip-notifier에는 그 웹 앱 주소 하나만 넣으면 됩니다. Google Cloud 프로젝트나 OAuth 설정은 필요 없습니다.
 
 - **업로드 위치:** 내 드라이브의 `SentryUSB` 폴더입니다(웹 설정에서 이름 변경 가능). 같은 이름의 폴더가 없으면 새로 만들고, 있으면 그 폴더를 씁니다. 파일 이름은 `SentryClips_2026-12-01_23-24-40-4cam.mp4`처럼 붙습니다.
-- **오래된 파일 자동 정리:** 업로드할 때마다 업로드 폴더에서 **7일**(웹 설정 "보관 기간", 0이면 지우지 않음)이 지난 파일을 지웁니다. 휴지통에 있는 파일도 용량을 차지하므로 휴지통을 거치지 않고 **바로 완전히 삭제**합니다. 이 폴더에는 다른 파일을 두지 마세요. 지운 파일은 서비스 로그에 남습니다.
+- **오래된 파일 자동 정리:** 업로드할 때마다 먼저 공간을 확인합니다.
+  - **남은 용량 기준 (기본 켬):** 구글 계정의 남은 용량이 **1GB**(웹 설정 "최소 남은 용량")보다 적으면, 업로드 폴더에서 **가장 오래된 파일부터** 필요한 만큼만 지웁니다. 지우는 양은 다시 1GB + 새 파일 크기가 남을 만큼입니다. 용량이 넉넉하면 아무것도 지우지 않습니다.
+  - **보관 기간 기준 (기본 끔):** "보관 기간"을 정하면, 남은 용량과 상관없이 그보다 오래된 파일도 지웁니다.
+  - 휴지통에 있는 파일도 용량을 차지하므로, 휴지통을 거치지 않고 **바로 완전히 삭제**합니다. 한 번에 최대 100개까지 지웁니다.
+  - 남은 용량은 Gmail·구글 포토와 함께 쓰는 계정 전체 기준입니다. 웹 설정 "구글 드라이브" 칸 상태에 표시됩니다.
+  - 업로드 폴더에는 **다른 파일을 두지 마세요.** 지운 파일 수는 서비스 로그에 남습니다.
 - **업로드 실패 시:** 카카오톡 첨부로 대신 보내지 않고, 실패 이유만 알립니다.
 - **공유 범위:** 기본은 비공개라서 내 구글 계정으로 로그인해야 링크가 열립니다. "링크가 있는 사람 누구나 보기"를 켜면 단톡방의 다른 사람도 열 수 있지만, 영상이 링크만으로 공개됩니다.
 - **파일 크기:** 파일 하나당 35MB까지입니다. 웹 앱 요청 한도가 약 50MB이고, 파일을 글자(base64)로 바꿔 보내면 크기가 약 1/3 늘기 때문입니다. "작게"·"보통" 영상은 2~10MB라 충분합니다.
@@ -33,28 +38,33 @@ clip-notifier가 이벤트 영상·사진을 카카오톡에 첨부하는 대신
  * returns the file link. Keep the web app URL private: anyone who has it
  * can upload into that folder. To change it, create a new deployment.
  *
- * Before each upload, files in that folder older than keepDays (sent by
- * clip-notifier, 0 = keep all) are deleted for good, not moved to the trash,
+ * Before each upload it makes room in that folder, oldest files first:
+ *  - minFreeBytes: when less than this (plus the new file) is free in your
+ *    Drive, delete just enough of the oldest files to get it back;
+ *  - keepDays: delete files older than this.
+ * Either is off at 0. Files are deleted for good, not moved to the trash,
  * because trashed files still use your storage. Keep nothing else in it.
  */
-const VERSION = 2;
+const VERSION = 3;
 const DEFAULT_FOLDER = "SentryUSB";
 const MAX_DELETE = 100;            // per upload, so one request stays short
+const API = "https://www.googleapis.com/drive/v3/files";
 
 function doPost(e) {
   try {
     const req = JSON.parse(e.postData.contents);
     if (req.action === "ping") {
-      return reply({ ok: true, version: VERSION });
+      return reply(Object.assign({ ok: true, version: VERSION }, storage()));
     }
     if (req.action !== "upload" || !req.name || !req.data) {
       return reply({ ok: false, version: VERSION, error: "bad request" });
     }
     const folder = getFolder(req.folder || DEFAULT_FOLDER);
+    const incoming = Math.ceil(req.data.length * 3 / 4);
     // Clean up first, so a full Drive gets room for this file.
-    let cleaned = { deleted: 0, failed: 0 };
+    let cleaned = { deleted: 0, failed: 0, freed: 0 };
     try {
-      cleaned = cleanup(folder, Number(req.keepDays) || 0);
+      cleaned = cleanup(folder, Number(req.keepDays) || 0, Number(req.minFreeBytes) || 0, incoming);
     } catch (err) {
       cleaned.error = String(err);
     }
@@ -64,10 +74,11 @@ function doPost(e) {
     if (req.share) {
       file.setSharing(DriveApp.Access.ANYONE_WITH_LINK, DriveApp.Permission.VIEW);
     }
-    return reply({ ok: true, version: VERSION, id: file.getId(), url: file.getUrl(),
-                   name: file.getName(), size: file.getSize(), folder: folder.getName(),
-                   deleted: cleaned.deleted, delete_failed: cleaned.failed,
-                   cleanup_error: cleaned.error });
+    return reply(Object.assign({
+      ok: true, version: VERSION, id: file.getId(), url: file.getUrl(),
+      name: file.getName(), size: file.getSize(), folder: folder.getName(),
+      deleted: cleaned.deleted, delete_failed: cleaned.failed, freed: cleaned.freed,
+      reason: cleaned.reason, cleanup_error: cleaned.error }, storage()));
   } catch (err) {
     return reply({ ok: false, version: VERSION, error: String(err) });
   }
@@ -82,38 +93,90 @@ function doGet() {
 // service" for the Drive API call).
 function setup() {
   getFolder(DEFAULT_FOLDER);
-  UrlFetchApp.fetch("https://www.googleapis.com/drive/v3/about?fields=user",
+  UrlFetchApp.fetch(API + "?pageSize=1&fields=files(id)",
                     { headers: { Authorization: "Bearer " + ScriptApp.getOAuthToken() } });
 }
 
-function cleanup(folder, keepDays) {
-  const out = { deleted: 0, failed: 0 };
-  if (!(keepDays > 0)) {
+// Free space in the whole account (Drive, Gmail and Photos share it).
+// limit is 0 when the account has no fixed limit.
+function storage() {
+  const limit = DriveApp.getStorageLimit();
+  const used = DriveApp.getStorageUsed();
+  return { storage_limit: limit, storage_used: used,
+           storage_free: limit > 0 ? Math.max(0, limit - used) : null };
+}
+
+function cleanup(folder, keepDays, minFree, incoming) {
+  const out = { deleted: 0, failed: 0, freed: 0 };
+  const cutoff = keepDays > 0 ? Date.now() - keepDays * 86400000 : 0;
+  let short = 0;                   // bytes still to free for minFree
+  if (minFree > 0) {
+    const st = storage();
+    if (st.storage_free !== null) {
+      short = Math.max(0, minFree + incoming - st.storage_free);
+    }
+  }
+  if (!cutoff && !short) {
     return out;
   }
-  const cutoff = Date.now() - keepDays * 86400000;
   const token = ScriptApp.getOAuthToken();
-  const files = folder.getFiles();
-  while (files.hasNext() && out.deleted + out.failed < MAX_DELETE) {
-    const f = files.next();
-    if (f.getDateCreated().getTime() >= cutoff) {
-      continue;
+  for (const f of oldestFirst(folder, token)) {
+    if (out.deleted + out.failed >= MAX_DELETE) {
+      break;
     }
-    const res = UrlFetchApp.fetch("https://www.googleapis.com/drive/v3/files/" + f.getId(),
-                                  { method: "delete", muteHttpExceptions: true,
-                                    headers: { Authorization: "Bearer " + token } });
-    if (res.getResponseCode() === 204) {
-      out.deleted++;
-      continue;
+    const tooOld = cutoff && f.created < cutoff;
+    if (!tooOld && out.freed >= short) {
+      break;                       // oldest first: nothing later is older
     }
-    try {                          // at least move it out of the folder
-      f.setTrashed(true);
+    const how = remove(f.id, token);
+    if (how) {
       out.deleted++;
-    } catch (err) {
+      if (how === "deleted") {
+        out.freed += f.size;       // the trash still counts against storage
+      }
+      out.reason = out.reason || (tooOld ? "age" : "space");
+    } else {
       out.failed++;
     }
   }
   return out;
+}
+
+// Files in the folder, oldest first: one Drive API call, or DriveApp if
+// that is not available.
+function oldestFirst(folder, token) {
+  const q = "'" + folder.getId() + "' in parents and trashed = false";
+  const res = UrlFetchApp.fetch(API + "?orderBy=createdTime&pageSize=" + MAX_DELETE +
+                                "&fields=files(id,size,createdTime)&q=" + encodeURIComponent(q),
+                                { muteHttpExceptions: true,
+                                  headers: { Authorization: "Bearer " + token } });
+  if (res.getResponseCode() === 200) {
+    return (JSON.parse(res.getContentText()).files || []).map(function (f) {
+      return { id: f.id, size: Number(f.size) || 0, created: Date.parse(f.createdTime) };
+    });
+  }
+  const list = [];
+  const files = folder.getFiles();
+  while (files.hasNext()) {
+    const f = files.next();
+    list.push({ id: f.getId(), size: f.getSize(), created: f.getDateCreated().getTime() });
+  }
+  return list.sort(function (a, b) { return a.created - b.created; });
+}
+
+function remove(id, token) {
+  const res = UrlFetchApp.fetch(API + "/" + id,
+                                { method: "delete", muteHttpExceptions: true,
+                                  headers: { Authorization: "Bearer " + token } });
+  if (res.getResponseCode() === 204) {
+    return "deleted";
+  }
+  try {                            // at least move it out of the folder
+    DriveApp.getFileById(id).setTrashed(true);
+    return "trashed";
+  } catch (err) {
+    return "";
+  }
 }
 
 function getFolder(name) {
