@@ -2544,7 +2544,7 @@ h3.sub{font-size:14px;margin:14px 0 2px;padding-top:10px;border-top:1px solid va
 <div class="row"><label for="max_wait">최대 대기 (초)<span class="hint">첫 감지 후 이 시간이 지나면 파일 처리 시작, 5–600</span></label><input type="number" id="max_wait" min="5" max="600" step="1"></div>
 </section>
 <section class="card"><h2>Iris 전송</h2>
-<div class="row stack"><label for="iris_room">방 키<span class="hint">알림을 받을 카카오톡 방 ID. 웹훅 주소 전체를 붙여 넣어도 방 키만 골라 저장합니다</span></label><input type="text" class="wide" id="iris_room" maxlength="500" autocomplete="off" spellcheck="false"></div>
+<div class="row stack"><label for="iris_room">방 키<span class="hint">알림을 받을 카카오톡 방 ID. 웹훅 주소 전체를 붙여 넣어도 방 키만 골라 저장합니다 · <a href="https://myteslabot.netlify.app/howtokakao2" target="_blank" rel="noopener">방 키 얻는 방법 ↗</a></span></label><input type="text" class="wide" id="iris_room" maxlength="500" autocomplete="off" spellcheck="false"></div>
 <details class="row stack" style="display:block"><summary class="hint" style="cursor:pointer">고급: 웹훅 서버 주소</summary>
 <div style="margin-top:6px"><input type="text" class="wide" id="iris_server" maxlength="500" spellcheck="false" placeholder="__IRIS_DEFAULT__"><span class="hint">기본값: <code>__IRIS_DEFAULT__</code> · 다른 Iris 서버를 쓸 때만 바꾸세요. 비우면 기본값</span></div></details>
 <div class="row"><label for="iris_verify_tls">인증서 검증<span class="hint">자체 서명 인증서를 쓰는 서버면 끄세요</span></label><input type="checkbox" id="iris_verify_tls"></div>
