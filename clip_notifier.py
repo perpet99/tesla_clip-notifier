@@ -563,7 +563,25 @@ def event_reason(fs, key, data=None):
 # --------------------------------------------------------------------------
 
 # Set from the web page (stored in settings.json) or CLIP_NOTIFIER_IRIS_URL.
-DEFAULT_IRIS_URL = ""
+DEFAULT_IRIS_SERVER = "https://217.142.147.219:5443"
+IRIS_HOOK_PATH = "/api/webhooks/"
+ROOM_RE = re.compile(r"^[A-Za-z0-9._~-]{1,200}$")
+
+
+def split_iris_url(url):
+    """'https://host:5443/api/webhooks/ROOM' -> (server, room); (None, None)
+    when it is not a webhook URL."""
+    m = re.match(r"^(https?://[^/?#]+)/api/webhooks/([^/?#]+)/?$", (url or "").strip())
+    return (m.group(1), urllib.parse.unquote(m.group(2))) if m else (None, None)
+
+
+def iris_url(settings):
+    """Full webhook URL from the server and the room key ('' if no room)."""
+    room = settings.get("iris_room") or ""
+    if not room:
+        return ""
+    server = (settings.get("iris_server") or DEFAULT_IRIS_SERVER).rstrip("/")
+    return server + IRIS_HOOK_PATH + urllib.parse.quote(room, safe="")
 # Always these four, in 2x2 grid order: top-left, top-right, bottom-left, bottom-right.
 CAMERAS = ("front", "back", "left_repeater", "right_repeater")
 CAMERA_LABELS = {"front": "전면", "back": "후면", "left_repeater": "좌측",
@@ -590,7 +608,8 @@ SETTINGS_SPEC = {
     "quiet":           ("num", 0, 300),
     "max_wait":        ("num", 5, 600),
     "title":           ("text", 60, None),
-    "iris_url":        ("text", 500, None),
+    "iris_room":       ("text", 200, None),
+    "iris_server":     ("text", 500, None),
     "iris_verify_tls": ("bool", None, None),
     "progress":        ("bool", None, None),
     "attach":          ("enum", ("photo", "video", "none"), None),
@@ -630,7 +649,9 @@ def default_settings():
         "quiet": float(env("CLIP_NOTIFIER_QUIET", 15)),
         "max_wait": float(env("CLIP_NOTIFIER_MAX_WAIT", 40)),
         "title": "",
-        "iris_url": env("CLIP_NOTIFIER_IRIS_URL", DEFAULT_IRIS_URL),
+        # Webhook = iris_server + /api/webhooks/ + iris_room (the KakaoTalk room key).
+        "iris_room": split_iris_url(env("CLIP_NOTIFIER_IRIS_URL", ""))[1] or "",
+        "iris_server": split_iris_url(env("CLIP_NOTIFIER_IRIS_URL", ""))[0] or DEFAULT_IRIS_SERVER,
         "iris_verify_tls": False,
         "progress": True,
         "attach": "video",
@@ -671,6 +692,7 @@ def validate_settings(raw, base):
     if not isinstance(raw, dict):
         raise ValueError("settings must be an object")
     out = dict(base)
+    pasted_server = None      # server from a whole webhook URL typed as the room key
     for key, val in raw.items():
         if key not in SETTINGS_SPEC:
             raise ValueError("unknown setting: %s" % key)
@@ -690,8 +712,19 @@ def validate_settings(raw, base):
             val = val.strip()
             if len(val) > a:
                 raise ValueError("%s is longer than %d characters" % (key, a))
-            if key == "iris_url" and val and not re.match(r"^https?://", val):
-                raise ValueError("iris_url must start with http:// or https://")
+            if key == "iris_room" and val:
+                if val.startswith(("http://", "https://")):   # pasted the whole URL
+                    server, room = split_iris_url(val)
+                    if not room:
+                        raise ValueError("방 키만 입력하세요 (웹훅 주소 맨 끝의 카카오톡 방 ID)")
+                    val = room
+                    pasted_server = server
+                if not ROOM_RE.match(val):
+                    raise ValueError("방 키에는 영문, 숫자, - _ . ~ 만 쓸 수 있습니다")
+            if key == "iris_server":
+                val = val.rstrip("/") or DEFAULT_IRIS_SERVER
+                if not re.match(r"^https?://[^/?#\s]+$", val):
+                    raise ValueError("서버 주소는 https://호스트:포트 형식이어야 합니다 (경로 없이)")
             if key == "gdrive_webapp_url" and val and not re.match(
                     r"^https://script\.google\.com/.+/exec$", val):
                 raise ValueError("웹 앱 주소는 https://script.google.com/…/exec 형식이어야 합니다")
@@ -703,6 +736,8 @@ def validate_settings(raw, base):
                 raise ValueError("%s must be a list of %s" % (key, ", ".join(a)))
             val = [c for c in a if c in val]
         out[key] = val
+    if pasted_server:
+        out["iris_server"] = pasted_server
     return out
 
 
@@ -787,7 +822,7 @@ def usage_text():
 
 def _post(url, verify, body, ctype, timeout, nfiles=0):
     if not url:
-        raise SendError("Iris 웹훅 주소가 설정되지 않았습니다")
+        raise SendError("Iris 방 키가 설정되지 않았습니다 (웹 설정 'Iris 전송')")
     req = urllib.request.Request(url, data=body, method="POST",
                                  headers={"Content-Type": ctype, "User-Agent": "clip-notifier"})
     ctx = _ssl_context(verify) if url.startswith("https://") else None
@@ -811,7 +846,7 @@ def _post(url, verify, body, ctype, timeout, nfiles=0):
 
 def iris_send_text(settings, text):
     body = json.dumps({"content": text[:4900]}).encode("utf-8")
-    return _post(settings["iris_url"], settings["iris_verify_tls"], body,
+    return _post(iris_url(settings), settings["iris_verify_tls"], body,
                  "application/json", 30)
 
 
@@ -828,7 +863,7 @@ def iris_send_files(settings, text, files):
                       "filename=\"%s\"\r\nContent-Type: %s\r\n\r\n"
                       % (boundary, i, name, ctype)).encode() + data + b"\r\n")
     parts.append(("--%s--\r\n" % boundary).encode())
-    return _post(settings["iris_url"], settings["iris_verify_tls"], b"".join(parts),
+    return _post(iris_url(settings), settings["iris_verify_tls"], b"".join(parts),
                  "multipart/form-data; boundary=%s" % boundary, 300, nfiles=len(files))
 
 
@@ -1314,6 +1349,11 @@ class Shared:
             if stored.get("size") in SIZE_ORDER:
                 stored.setdefault("size_sentry", stored["size"])
                 stored.setdefault("size_saved", stored["size"])
+            # The full webhook URL became server + room key.
+            if stored.get("iris_url") and "iris_room" not in stored:
+                server, room = split_iris_url(stored["iris_url"])
+                if room:
+                    stored["iris_room"], stored["iris_server"] = room, server
             stored = {k: v for k, v in stored.items() if k in SETTINGS_SPEC}
             self.settings = validate_settings(stored, self.settings)
         except FileNotFoundError:
@@ -1358,7 +1398,7 @@ class Shared:
         return new
 
     # Connection details survive a reset, so it does not cut the notifier off.
-    RESET_KEEP = ("iris_url", "iris_verify_tls", "gdrive_webapp_url")
+    RESET_KEEP = ("iris_room", "iris_server", "iris_verify_tls", "gdrive_webapp_url")
 
     def reset_settings(self):
         with self.lock:
@@ -1861,7 +1901,7 @@ def _net_loop(shared):
             continue
         now = time.time()
         internet = any(tcp_ok(h, p) for h, p in INTERNET_PROBES)
-        endpoint = webhook_endpoint(s["iris_url"])
+        endpoint = webhook_endpoint(iris_url(s))
         hook = tcp_ok(*endpoint) if endpoint else False
         dev, route = route_info(endpoint[0] if endpoint else INTERNET_PROBES[0][0])
 
@@ -2504,7 +2544,9 @@ h3.sub{font-size:14px;margin:14px 0 2px;padding-top:10px;border-top:1px solid va
 <div class="row"><label for="max_wait">최대 대기 (초)<span class="hint">첫 감지 후 이 시간이 지나면 파일 처리 시작, 5–600</span></label><input type="number" id="max_wait" min="5" max="600" step="1"></div>
 </section>
 <section class="card"><h2>Iris 전송</h2>
-<div class="row stack"><label for="iris_url">웹훅 주소<span class="hint">https://서버:5443/api/webhooks/카카오톡_방_ID</span></label><input type="text" class="wide" id="iris_url" maxlength="500"></div>
+<div class="row stack"><label for="iris_room">방 키<span class="hint">알림을 받을 카카오톡 방 ID. 웹훅 주소 전체를 붙여 넣어도 방 키만 골라 저장합니다</span></label><input type="text" class="wide" id="iris_room" maxlength="500" autocomplete="off" spellcheck="false"></div>
+<details class="row stack" style="display:block"><summary class="hint" style="cursor:pointer">고급: 웹훅 서버 주소</summary>
+<div style="margin-top:6px"><input type="text" class="wide" id="iris_server" maxlength="500" spellcheck="false" placeholder="__IRIS_DEFAULT__"><span class="hint">기본값: <code>__IRIS_DEFAULT__</code> · 다른 Iris 서버를 쓸 때만 바꾸세요. 비우면 기본값</span></div></details>
 <div class="row"><label for="iris_verify_tls">인증서 검증<span class="hint">자체 서명 인증서를 쓰는 서버면 끄세요</span></label><input type="checkbox" id="iris_verify_tls"></div>
 <div class="row"><label for="progress">단계별 진행 알림<span class="hint">감지 → 준비 → 업로드 → 완료를 각각 알림</span></label><input type="checkbox" id="progress"></div>
 <div class="row"><label for="title">알림 머리말<span class="hint">비우면 SentryUSB 설정의 제목 사용</span></label><input type="text" id="title" maxlength="60"></div>
@@ -2571,7 +2613,7 @@ h3.sub{font-size:14px;margin:14px 0 2px;padding-top:10px;border-top:1px solid va
 </main><script>
 const $=id=>document.getElementById(id);
 const LABEL={front:"전면",back:"후면",left_repeater:"좌측",right_repeater:"우측",left_pillar:"좌측 필러",right_pillar:"우측 필러"};
-const bools=["gdrive_enabled","gdrive_share","enabled","notify_sentry","notify_saved","encrypt_notify","iris_verify_tls","progress","power_check","net_notify","metrics_enabled"],nums=["poll","quiet","max_wait","video_seconds","max_upload_mb","file_wait","power_interval","power_cooldown","net_interval","metrics_interval","metrics_keep_days","gdrive_keep_days","gdrive_min_free_gb"],texts=["title","iris_url","gdrive_folder"],sels=["attach","size_sentry","size_saved","ffmpeg_cpu","layout_sentry","layout_saved"];
+const bools=["gdrive_enabled","gdrive_share","enabled","notify_sentry","notify_saved","encrypt_notify","iris_verify_tls","progress","power_check","net_notify","metrics_enabled"],nums=["poll","quiet","max_wait","video_seconds","max_upload_mb","file_wait","power_interval","power_cooldown","net_interval","metrics_interval","metrics_keep_days","gdrive_keep_days","gdrive_min_free_gb"],texts=["title","iris_room","iris_server","gdrive_folder"],sels=["attach","size_sentry","size_saved","ffmpeg_cpu","layout_sentry","layout_saved"];
 let loaded=false;
 const fmt=t=>t?new Date(t*1000).toLocaleString():"–";
 function say(text,ok){const m=$("msg");m.textContent=text;m.className=ok?"ok":"bad"}
@@ -2588,7 +2630,7 @@ function netRow(n){
   if(!n.enabled)return `<dt>인터넷</dt><dd>감시 꺼짐</dd>`;
   let st;
   if(n.online)st='<span class="ok">연결됨</span>';
-  else if(!n.webhook_set)st=n.internet?'<span class="ok">인터넷 연결됨</span> · 웹훅 주소 없음':'<span class="bad">끊김</span>';
+  else if(!n.webhook_set)st=n.internet?'<span class="ok">인터넷 연결됨</span> · 방 키 없음':'<span class="bad">끊김</span>';
   else if(n.internet)st='<span class="bad">웹훅 서버 접속 불가</span> (인터넷은 연결됨, 서버 방화벽 확인)';
   else st='<span class="bad">끊김</span>';
   return `<dt>인터넷</dt><dd>${st} · ${esc(n.route)}${n.offline_since?" · "+fmt(n.offline_since)+"부터":""}</dd>`;
@@ -2747,6 +2789,7 @@ refresh();setInterval(refresh,3000);
 </script></body></html>
 """
 
+PAGE = PAGE.replace("__IRIS_DEFAULT__", DEFAULT_IRIS_SERVER)
 
 LOGS_PAGE = r"""<!doctype html>
 <html lang="ko"><head><meta charset="utf-8">
@@ -3052,7 +3095,8 @@ def main():
     cat.add_argument("path")
     sub.add_parser("scan")
     t = sub.add_parser("test-notify")
-    t.add_argument("--url", default=os.environ.get("CLIP_NOTIFIER_IRIS_URL", DEFAULT_IRIS_URL))
+    t.add_argument("--url", default=os.environ.get("CLIP_NOTIFIER_IRIS_URL", ""),
+                   help="full webhook URL: https://host:5443/api/webhooks/ROOM")
 
     args = p.parse_args()
     if args.cmd == "run":
@@ -3077,7 +3121,7 @@ def main():
             print(k)
     elif args.cmd == "test-notify":
         s = default_settings()
-        s["iris_url"] = args.url
+        s["iris_server"], s["iris_room"] = split_iris_url(args.url)
         try:
             iris_send_text(s, title_prefix(s) + "clip-notifier 테스트 메시지")
             print("sent")
