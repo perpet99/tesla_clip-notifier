@@ -1924,6 +1924,8 @@ def _net_loop(shared):
                 text += "\n" + usage_text()
                 text += "\n버전: %s" % VERSION
                 links = settings_page_urls(getattr(shared.args, "web_port", 8091))
+                if online is None:   # at start: also the SentryUSB page itself
+                    links.append("http://%s.local" % socket.gethostname())
                 if links:
                     text += "\n설정 페이지:\n" + "\n".join(links)
                 log("connectivity: webhook reachable via %s" % route)
