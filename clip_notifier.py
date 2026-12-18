@@ -632,6 +632,8 @@ SETTINGS_SPEC = {
     "power_cooldown":  ("num", 1, 120),
     "net_notify":      ("bool", None, None),
     "net_interval":    ("num", 10, 600),
+    "recent_check":    ("bool", None, None),
+    "recent_minutes":  ("num", 1, 30),
     "metrics_enabled": ("bool", None, None),
     "metrics_interval": ("num", 10, 600),
     "metrics_keep_days": ("num", 1, 90),
@@ -679,6 +681,9 @@ def default_settings():
         "power_cooldown": 10.0,    # minutes without undervoltage before "recovered"
         "net_notify": True,
         "net_interval": 30.0,      # seconds between connectivity checks
+        # Alert when no RecentClips clip appears this many minutes after boot.
+        "recent_check": True,
+        "recent_minutes": 3.0,
         # Temperature / voltage / CPU history for the log page.
         "metrics_enabled": True,
         "metrics_interval": 60.0,  # seconds between samples
@@ -1375,6 +1380,7 @@ class Shared:
             "ffmpeg": shutil.which("ffmpeg") is not None,
             "power": None,
             "net": None,
+            "recent": None,
         }
         self.history = []   # newest first: {"time", "message", "ok", "detail"}
 
@@ -2236,6 +2242,138 @@ def logs_api(query):
 
 
 # --------------------------------------------------------------------------
+# RecentClips check after boot
+# --------------------------------------------------------------------------
+# The car writes a clip per camera to TeslaCam/RecentClips about every
+# minute while the dashcam runs. After the Pi boots (the car woke up), a new
+# or growing clip should show up within a few minutes; if none does, the car
+# is not recording to this drive. Times use the uptime, not the clock, which
+# is often unsynced right after boot.
+
+RECENT_DIR = "TeslaCam/RecentClips"
+RECENT_POLL = 20                     # seconds between checks
+RECENT_GIVE_UP = 60 * 60             # stop waiting this long after boot
+
+
+def read_uptime():
+    with open("/proc/uptime") as f:
+        return float(f.read().split()[0])
+
+
+def recent_snapshot(image_path):
+    """{name: size} of the clips in RecentClips (and in its newest dated
+    subfolder, if the firmware uses them)."""
+    img = Image(image_path)
+    try:
+        fs = open_camfs(img)
+        out = {}
+        entries = fs.list_path(RECENT_DIR)
+        for e in entries:
+            if not e.is_dir and e.name.lower().endswith(".mp4"):
+                out[e.name] = e.size
+        subdirs = sorted(e.name for e in entries if e.is_dir and not e.name.startswith("."))
+        if subdirs:
+            for e in fs.list_path(RECENT_DIR + "/" + subdirs[-1]):
+                if not e.is_dir and e.name.lower().endswith(".mp4"):
+                    out[subdirs[-1] + "/" + e.name] = e.size
+        return out
+    finally:
+        img.close()
+
+
+def _newest_clip(snap):
+    names = [n.rsplit("/", 1)[-1] for n in snap]
+    m = [CLIP_RE.match(n) for n in names]
+    stamps = sorted(x.group(1) for x in m if x)
+    return stamps[-1] if stamps else None
+
+
+def _clip_label(stamp):
+    """'2026-12-18_01-40-10' -> '2026-12-18 01:40:10 (차량 시각)'."""
+    if not stamp:
+        return "없음"
+    day, _, hms = stamp.partition("_")
+    return "%s %s (차량 시각)" % (day, hms.replace("-", ":"))
+
+
+def recent_monitor(shared):
+    try:
+        _recent_check(shared)
+    except Exception as exc:  # noqa: BLE001 - never take the service down
+        log("RecentClips check error: %r" % exc)
+        with shared.lock:
+            shared.status["recent"] = {"state": "error", "error": str(exc)}
+
+
+def _recent_check(shared):
+    """Once per boot: alert when no RecentClips clip appears or grows within
+    `recent_minutes` of boot; report when recording starts after an alert."""
+    def set_status(**kw):
+        with shared.lock:
+            shared.status["recent"] = kw
+
+    s = shared.get_settings()
+    window = s["recent_minutes"] * 60
+    up = read_uptime()
+    if up > window + 120:
+        # Started long after boot (an update or restart): nothing to judge.
+        log("RecentClips check skipped: service started %s after boot" % human_duration(up))
+        set_status(state="skipped", uptime=up)
+        return
+    baseline, last_error, alerted = None, None, False
+    unsent = None          # the alert, until it gets through (network may be late)
+    set_status(state="waiting", deadline_uptime=window)
+    while True:
+        s = shared.get_settings()
+        up = read_uptime()
+        if unsent and send_text(shared, s, unsent):
+            unsent = None
+        try:
+            snap = recent_snapshot(shared.args.image)
+            last_error = None
+        except Exception as exc:  # noqa: BLE001 - car may be mid-write, image missing
+            snap, last_error = None, str(exc)
+        if snap is not None:
+            if baseline is None:
+                baseline = snap
+            elif any(baseline.get(n) != size for n, size in snap.items()):
+                newest = _newest_clip(snap)
+                log("RecentClips recording confirmed %s after boot (newest %s)"
+                    % (human_duration(up), newest))
+                set_status(state="ok", confirmed_uptime=up, newest=newest)
+                if unsent:
+                    log("RecentClips: recording started before the alert could be sent; dropped it")
+                elif alerted and s["recent_check"]:
+                    text = (title_prefix(s) + "✅ 블랙박스 녹화 확인\n부팅 %s 뒤 RecentClips에 "
+                            "새 영상이 올라왔습니다 (%s)" % (human_duration(up), _clip_label(newest)))
+                    while not send_text(shared, s, text) and read_uptime() < RECENT_GIVE_UP:
+                        time.sleep(RECENT_POLL)
+                return
+        if not s["recent_check"]:
+            set_status(state="off")
+        elif not alerted and up >= window:
+            alerted = True
+            newest = _newest_clip(baseline) if baseline else None
+            text = (title_prefix(s) + "⚠️ 블랙박스 녹화가 확인되지 않습니다\n"
+                    "부팅 후 %s 동안 RecentClips에 새 영상이 없습니다.\n" % human_duration(window))
+            if last_error:
+                text += "USB 디스크 이미지를 읽지 못했습니다: %s\n" % last_error
+            else:
+                text += "마지막 영상: %s\n" % _clip_label(newest)
+            text += ("차가 USB 드라이브를 인식하지 못했거나 블랙박스 녹화가 꺼져 있을 수 있습니다. "
+                     "차량 화면 위쪽의 블랙박스(카메라) 아이콘과 USB 연결을 확인하세요.")
+            log("RecentClips: no new clip %s after boot" % human_duration(up))
+            unsent = None if send_text(shared, s, text) else text
+            set_status(state="alert", alert_uptime=up, newest=newest, error=last_error)
+        elif not alerted:
+            set_status(state="waiting", deadline_uptime=window, uptime=up, error=last_error)
+        if up > RECENT_GIVE_UP:
+            log("RecentClips: still no new clip %s after boot, stopped checking" % human_duration(up))
+            return
+        time.sleep(RECENT_POLL)
+
+
+# --------------------------------------------------------------------------
 # Encrypted dashcam clips (firmware 2026.20+ "Dashcam Clip Encryption")
 # --------------------------------------------------------------------------
 
@@ -2294,6 +2432,7 @@ def run(args):
     threading.Thread(target=power_monitor, args=(shared,), name="power", daemon=True).start()
     threading.Thread(target=net_monitor, args=(shared,), name="net", daemon=True).start()
     threading.Thread(target=metrics_monitor, args=(shared,), name="metrics", daemon=True).start()
+    threading.Thread(target=recent_monitor, args=(shared,), name="recent", daemon=True).start()
     s = shared.get_settings()
     log("clip-notifier %s starting: image=%s poll=%ss quiet=%ss max_wait=%ss web=%s:%d"
         % (VERSION, args.image, s["poll"], s["quiet"], s["max_wait"], args.web_bind, args.web_port))
@@ -2541,6 +2680,8 @@ h3.sub{font-size:14px;margin:14px 0 2px;padding-top:10px;border-top:1px solid va
 <div class="row"><label for="notify_sentry">SentryClips<span class="hint">감시 모드 이벤트</span></label><input type="checkbox" id="notify_sentry"></div>
 <div class="row"><label for="notify_saved">SavedClips<span class="hint">수동 저장, 경적 저장 등</span></label><input type="checkbox" id="notify_saved"></div>
 <div class="row"><label for="encrypt_notify">암호화 영상 경고<span class="hint">TeslaCam/EncryptedClips에 암호화된 영상이 생기면 차량에서 암호화를 끄라고 알림 (최대 6시간에 1번)</span></label><input type="checkbox" id="encrypt_notify"></div>
+<div class="row"><label for="recent_check">부팅 후 녹화 확인<span class="hint">Pi가 켜진 뒤 정해진 시간 안에 RecentClips에 새 영상이 올라오지 않으면 알림 (블랙박스 녹화가 안 되는 상황). 나중에 녹화가 시작되면 확인 알림</span></label><input type="checkbox" id="recent_check"></div>
+<div class="row"><label for="recent_minutes">녹화 확인 시간 (분)<span class="hint">부팅 후 이 시간까지 기다림, 1–30</span></label><input type="number" id="recent_minutes" min="1" max="30" step="1"></div>
 <div class="row"><label for="poll">확인 주기 (초)<span class="hint">디스크를 읽는 간격, 2–300</span></label><input type="number" id="poll" min="2" max="300" step="1"></div>
 <div class="row"><label for="quiet">묶음 대기 (초)<span class="hint">이어지는 이벤트를 모으는 시간, 0–300</span></label><input type="number" id="quiet" min="0" max="300" step="1"></div>
 <div class="row"><label for="max_wait">최대 대기 (초)<span class="hint">첫 감지 후 이 시간이 지나면 파일 처리 시작, 5–600</span></label><input type="number" id="max_wait" min="5" max="600" step="1"></div>
@@ -2615,7 +2756,7 @@ h3.sub{font-size:14px;margin:14px 0 2px;padding-top:10px;border-top:1px solid va
 </main><script>
 const $=id=>document.getElementById(id);
 const LABEL={front:"전면",back:"후면",left_repeater:"좌측",right_repeater:"우측",left_pillar:"좌측 필러",right_pillar:"우측 필러"};
-const bools=["gdrive_enabled","gdrive_share","enabled","notify_sentry","notify_saved","encrypt_notify","iris_verify_tls","progress","power_check","net_notify","metrics_enabled"],nums=["poll","quiet","max_wait","video_seconds","max_upload_mb","file_wait","power_interval","power_cooldown","net_interval","metrics_interval","metrics_keep_days","gdrive_keep_days","gdrive_min_free_gb"],texts=["title","iris_room","iris_server","gdrive_folder"],sels=["attach","size_sentry","size_saved","ffmpeg_cpu","layout_sentry","layout_saved"];
+const bools=["gdrive_enabled","gdrive_share","enabled","notify_sentry","notify_saved","encrypt_notify","iris_verify_tls","progress","power_check","net_notify","metrics_enabled","recent_check"],nums=["poll","quiet","max_wait","video_seconds","max_upload_mb","file_wait","power_interval","power_cooldown","net_interval","metrics_interval","metrics_keep_days","gdrive_keep_days","gdrive_min_free_gb","recent_minutes"],texts=["title","iris_room","iris_server","gdrive_folder"],sels=["attach","size_sentry","size_saved","ffmpeg_cpu","layout_sentry","layout_saved"];
 let loaded=false;
 const fmt=t=>t?new Date(t*1000).toLocaleString():"–";
 function say(text,ok){const m=$("msg");m.textContent=text;m.className=ok?"ok":"bad"}
@@ -2636,6 +2777,14 @@ function netRow(n){
   else if(n.internet)st='<span class="bad">웹훅 서버 접속 불가</span> (인터넷은 연결됨, 서버 방화벽 확인)';
   else st='<span class="bad">끊김</span>';
   return `<dt>인터넷</dt><dd>${st} · ${esc(n.route)}${n.offline_since?" · "+fmt(n.offline_since)+"부터":""}</dd>`;
+}
+function recentRow(r){
+  if(!r)return "";
+  const up=x=>x==null?"":(x>=60?Math.floor(x/60)+"분 ":"")+Math.round(x%60)+"초";
+  const t={waiting:`확인 중 (부팅 후 ${up(r.deadline_uptime)}까지)`,ok:`<span class="ok">정상</span> · 부팅 ${up(r.confirmed_uptime)} 뒤 새 영상 확인`,
+    alert:`<span class="bad">새 영상 없음</span> · 부팅 ${up(r.alert_uptime)} 뒤 알림 보냄`,skipped:"이번 부팅에는 확인하지 않음 (서비스가 늦게 시작됨)",
+    off:"꺼짐",error:`<span class="bad">오류: ${esc(r.error||"")}</span>`}[r.state]||esc(r.state);
+  return `<dt>부팅 후 녹화</dt><dd>${t}${r.error&&r.state!=="error"?' <span class="bad">('+esc(r.error)+')</span>':""}</dd>`;
 }
 function powerRow(p){
   if(!p)return `<dt>전원</dt><dd>확인 중…</dd>`;
@@ -2670,6 +2819,7 @@ async function refresh(){
     `<dt>ffmpeg</dt><dd>${s.ffmpeg?'<span class="ok">설치됨</span>':'<span class="bad">없음 (첨부 불가)</span>'}</dd>`+
     netRow(s.net)+
     powerRow(s.power)+
+    recentRow(s.recent)+
     (s.failures?`<dt>연속 실패</dt><dd class="bad">${s.failures}회: ${esc(s.last_error||"")}</dd>`:"")+
     `<dt>서비스 시작</dt><dd>${fmt(s.started)}</dd>`+
     `<dt>버전</dt><dd>${esc(s.version||"unknown")}</dd>`+
