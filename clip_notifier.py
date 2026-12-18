@@ -1849,6 +1849,22 @@ def route_info(host):
     return dev, "유선 (%s)" % dev
 
 
+def local_ipv4():
+    """[(address, interface)] for each global IPv4 address."""
+    found = []
+    try:
+        out = subprocess.run(["ip", "-4", "-o", "addr", "show", "scope", "global"],
+                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                             timeout=5).stdout.decode()
+        for line in out.splitlines():
+            parts = line.split()
+            if len(parts) >= 4 and parts[2] == "inet":
+                found.append((parts[3].split("/")[0], parts[1]))
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    return found
+
+
 def settings_page_urls(port):
     """Links to this web page: <hostname>.local plus each global IPv4
     address with its interface (Wi-Fi / LTE dongle / ...)."""
@@ -1857,16 +1873,7 @@ def settings_page_urls(port):
         urls.append("http://%s.local:%d/" % (socket.gethostname(), port))
     except OSError:
         pass
-    try:
-        out = subprocess.run(["ip", "-4", "-o", "addr", "show", "scope", "global"],
-                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                             timeout=5).stdout.decode()
-        for line in out.splitlines():
-            parts = line.split()
-            if len(parts) >= 4 and parts[2] == "inet":
-                urls.append("http://%s:%d/ (%s)" % (parts[3].split("/")[0], port, parts[1]))
-    except (OSError, subprocess.TimeoutExpired):
-        pass
+    urls += ["http://%s:%d/ (%s)" % (ip, port, dev) for ip, dev in local_ipv4()]
     return urls
 
 
@@ -1931,7 +1938,7 @@ def _net_loop(shared):
                 text += "\n버전: %s" % VERSION
                 links = settings_page_urls(getattr(shared.args, "web_port", 8091))
                 if online is None:   # at start: also the SentryUSB page itself
-                    links.append("http://%s.local" % socket.gethostname())
+                    links += ["http://%s/ (%s, SentryUSB)" % (ip, dev) for ip, dev in local_ipv4()]
                 if links:
                     text += "\n설정 페이지:\n" + "\n".join(links)
                 log("connectivity: webhook reachable via %s" % route)
@@ -2360,8 +2367,11 @@ def _recent_check(shared):
                 text += "USB 디스크 이미지를 읽지 못했습니다: %s\n" % last_error
             else:
                 text += "마지막 영상: %s\n" % _clip_label(newest)
-            text += ("차가 USB 드라이브를 인식하지 못했거나 블랙박스 녹화가 꺼져 있을 수 있습니다. "
-                     "차량 화면 위쪽의 블랙박스(카메라) 아이콘과 USB 연결을 확인하세요.")
+            text += "Pi(SentryUSB)를 재부팅해 보세요."
+            links = settings_page_urls(getattr(shared.args, "web_port", 8091))
+            links += ["http://%s/ (%s, SentryUSB)" % (ip, dev) for ip, dev in local_ipv4()]
+            if links:
+                text += "\n설정 페이지:\n" + "\n".join(links)
             log("RecentClips: no new clip %s after boot" % human_duration(up))
             unsent = None if send_text(shared, s, text) else text
             set_status(state="alert", alert_uptime=up, newest=newest, error=last_error)
